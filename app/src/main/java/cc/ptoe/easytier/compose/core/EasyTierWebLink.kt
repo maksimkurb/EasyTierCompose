@@ -308,6 +308,7 @@ object EasyTierWebLink {
                 dhcp = dhcp,
                 proxyNetworks = root.proxyNetworks(),
                 manualRoutes = if (root.bool("enable_manual_routes") == true) root.strings("routes") else emptyList(),
+                enableManualRoutes = root.bool("enable_manual_routes") == true,
                 exitNodes = root.strings("exit_nodes"),
                 enableMagicDns = root.bool("enable_magic_dns") ?: false,
                 tunMode = tunMode,

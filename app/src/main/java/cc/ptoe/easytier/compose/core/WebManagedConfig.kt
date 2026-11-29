@@ -188,6 +188,8 @@ internal data class WebAppliedConfig(
     val toml: String,
     val enableMagicDns: Boolean,
     val mtu: Int,
+    /** Delivered manual routes: null = off (peer proxy_cidrs), empty = install none. */
+    val manualRoutes: List<String>? = null,
 )
 
 /**
@@ -201,7 +203,12 @@ internal fun webAppliedConfig(rawToml: String?): WebAppliedConfig? {
         is TomlImportResult.Success -> result.profile
         is TomlImportResult.Failure -> return null
     }
-    return WebAppliedConfig(toml = toml, enableMagicDns = imported.enableMagicDns, mtu = imported.mtu)
+    return WebAppliedConfig(
+        toml = toml,
+        enableMagicDns = imported.enableMagicDns,
+        mtu = imported.mtu,
+        manualRoutes = imported.manualRoutesOrNull,
+    )
 }
 
 /**

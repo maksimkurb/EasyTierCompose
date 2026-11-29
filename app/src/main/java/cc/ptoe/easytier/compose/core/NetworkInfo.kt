@@ -147,3 +147,67 @@ fun EasyTierProfile.withDeviceHostnameIfBlank(context: Context): EasyTierProfile
     if (normalized.isEmpty()) return this
     return copy(hostname = normalized)
 }
+
+/** Magic DNS resolver address served by the core inside the virtual network. */
+const val MAGIC_DNS_ADDRESS = "100.100.100.101"
+const val MAGIC_DNS_ROUTE = "$MAGIC_DNS_ADDRESS/32"
+
+/**
+ * Manual routes of an (effective) profile as the core understands them: `null`
+ * when manual routes are off (peer `proxy_cidrs` decide), otherwise the exact
+ * list, which may be empty ("install no extra routes").
+ */
+val EasyTierProfile.manualRoutesOrNull: List<String>?
+    get() = if (manualRoutesEnabled) manualRoutes else null
+
+/**
+ * Manual routes are on when the profile says so explicitly (a TOML or a
+ * config server with `routes = []`) or when it lists any route (the editor has
+ * no separate toggle).
+ */
+val EasyTierProfile.manualRoutesEnabled: Boolean
+    get() = enableManualRoutes || manualRoutes.any(String::isNotBlank)
+
+/**
+ * Routes the VpnService installs for a session.
+ *
+ * - own virtual subnet (from [virtualIpv4Cidr]), always;
+ * - [manualRoutes] when not null (manual routes enabled; empty = nothing
+ *   else), otherwise every peer-advertised [peerProxyCidrs];
+ * - [MAGIC_DNS_ROUTE] when [magicDns] is on, so the resolver address is
+ *   reachable through the TUN.
+ *
+ * Every entry is normalized to its IPv4 network address (VpnService.Builder
+ * rejects a route with host bits set); malformed or non-IPv4 entries are
+ * dropped. The result is distinct and sorted so callers can compare it.
+ */
+fun selectVpnRoutes(
+    virtualIpv4Cidr: String?,
+    peerProxyCidrs: List<String>,
+    manualRoutes: List<String>?,
+    magicDns: Boolean,
+): List<String> {
+    val subnet = virtualIpv4Cidr?.let(::ipv4NetworkCidr)
+    val extra = manualRoutes ?: peerProxyCidrs
+    val dns = if (magicDns) listOf(MAGIC_DNS_ROUTE) else emptyList()
+    return (listOfNotNull(subnet) + extra.mapNotNull { ipv4NetworkCidr(normalizeCidr(it.trim())) } + dns)
+        .distinct()
+        .sorted()
+}
+
+/** "10.126.126.7/24" -> "10.126.126.0/24"; null for anything that is not an IPv4 CIDR. */
+fun ipv4NetworkCidr(cidr: String): String? {
+    val parts = cidr.trim().split('/')
+    if (parts.size != 2) return null
+    val prefix = parts[1].toIntOrNull()?.takeIf { it in 0..32 } ?: return null
+    val octets = parts[0].split('.')
+    if (octets.size != 4) return null
+    var addr = 0L
+    for (octet in octets) {
+        val value = octet.toIntOrNull()?.takeIf { it in 0..255 } ?: return null
+        addr = (addr shl 8) or value.toLong()
+    }
+    val mask = if (prefix == 0) 0L else (0xFFFFFFFFL shl (32 - prefix)) and 0xFFFFFFFFL
+    val net = addr and mask
+    return "${(net shr 24) and 0xFF}.${(net shr 16) and 0xFF}.${(net shr 8) and 0xFF}.${net and 0xFF}/$prefix"
+}

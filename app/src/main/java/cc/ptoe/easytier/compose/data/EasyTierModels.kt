@@ -232,6 +232,12 @@ data class EasyTierProfile(
     val dhcp: Boolean,
     val proxyNetworks: List<ProxyNetwork> = emptyList(),
     val manualRoutes: List<String> = emptyList(),
+    /**
+     * Manual routes are on even when [manualRoutes] is empty: the core then
+     * installs no routes from peers (`routes = []`, e.g. delivered by a config
+     * server). See `manualRoutesEnabled` in core/NetworkInfo.kt.
+     */
+    val enableManualRoutes: Boolean = false,
     val exitNodes: List<String> = emptyList(),
     val enableMagicDns: Boolean,
     val tunMode: TunMode,

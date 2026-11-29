@@ -1,18 +1,38 @@
 package cc.ptoe.easytier.compose.transport.vpn
 
 import android.content.Context
-import android.content.Intent
 import android.net.VpnService
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
 import cc.ptoe.easytier.compose.R
 import androidx.core.content.ContextCompat
+import cc.ptoe.easytier.compose.core.manualRoutesOrNull
+import cc.ptoe.easytier.compose.core.selectVpnRoutes
 import cc.ptoe.easytier.compose.data.EasyTierProfile
 import cc.ptoe.easytier.compose.data.GlobalSettings
 import cc.ptoe.easytier.compose.data.RuntimeState
 import cc.ptoe.easytier.compose.data.RuntimeStatus
 import cc.ptoe.easytier.compose.transport.RuntimeTransport
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.withTimeoutOrNull
+
+/** Something the system or the VPN service did to a running VPN session. */
+sealed interface VpnTransportEvent {
+    /** Transport session the event belongs to; see [VpnTunTransport.isCurrent]. */
+    val session: Long
+
+    /** The user disconnected in Android settings, or another VPN app took over. */
+    data class Revoked(override val session: Long) : VpnTransportEvent
+
+    /** The service could not establish the interface or attach it to the core. */
+    data class Failed(override val session: Long, val message: String) : VpnTransportEvent
+}
 
 class VpnTunTransport(
     private val context: Context,
@@ -31,8 +51,7 @@ class VpnTunTransport(
     }
 
     // Guards against establishWhenResolved racing with stop(): once running flips to
-    // false, no further startForegroundService intents are posted, so stopService()
-    // cannot be re-activated by a late poll iteration.
+    // false, no further startForegroundService intents are posted.
     @Volatile private var running: Boolean = false
     // Tracks the last established VPN state so we only re-establish when the address
     // or routes actually change, instead of re-calling startForegroundService every
@@ -48,12 +67,38 @@ class VpnTunTransport(
     private var activeInstanceName: String? = null
     // Magic DNS is a device setting too: in config-server mode it comes from the
     // delivered configuration rather than from the local profile.
-    private var activeDns: Boolean = false
+    @Volatile private var activeDns: Boolean = false
+    // Manual routes of the active session: null = route peer proxy_cidrs,
+    // otherwise exactly this list (possibly empty). See selectVpnRoutes.
+    @Volatile private var activeManualRoutes: List<String>? = null
+    // Transport session id (see VpnSessionLedger); 0 = none yet.
+    @Volatile private var activeSession: Long = 0L
+
+    /**
+     * Revocations and service-side failures of the *current* session. Events of
+     * an older session are dropped; a collector that may act late (e.g. after
+     * waiting for a lock) must re-check [isCurrent] first.
+     */
+    val events: Flow<VpnTransportEvent> = VpnSessions.events.mapNotNull { event ->
+        if (!running || event.session != activeSession) return@mapNotNull null
+        when (event) {
+            is VpnServiceEvent.Revoked -> VpnTransportEvent.Revoked(event.session)
+            is VpnServiceEvent.Failed -> VpnTransportEvent.Failed(
+                event.session,
+                "${context.getString(R.string.error_vpn_establish_failed)}: ${event.reason}",
+            )
+        }
+    }
+
+    /** True while [event] still refers to the running session. */
+    fun isCurrent(event: VpnTransportEvent): Boolean = running && event.session == activeSession
 
     override suspend fun start(profile: EasyTierProfile, toml: String, globalSettings: GlobalSettings): RuntimeStatus {
         running = true
+        activeSession = VpnSessions.ledger.newSession()
         activeInstanceName = profile.id
         activeDns = profile.enableMagicDns
+        activeManualRoutes = profile.manualRoutesOrNull
         activeMtu = profile.mtu
         establishedIpv4Cidr = null
         establishedRoutes = emptyList()
@@ -71,7 +116,7 @@ class VpnTunTransport(
                     .also { running = false; mutableStatus.value = it }
             }
         }
-        return startPrepared(profile, ipv4Cidr, emptyList())
+        return startPrepared(profile, ipv4Cidr)
     }
 
     /**
@@ -79,14 +124,20 @@ class VpnTunTransport(
      * (e.g. BootCompletedReceiver). EasyTierVpnService FGS is already running with the
      * VPN interface established, so we restore [running] and the established address/
      * routes to prevent establishWhenResolved() from redundantly re-launching the FGS
-     * with the same parameters.
+     * with the same parameters. [routes] are the peer proxy_cidrs, as for
+     * [establishWhenResolved].
      */
     fun adopt(profile: EasyTierProfile, ipv4Cidr: String?, routes: List<String>): RuntimeStatus {
         running = true
+        // The service shares this process: take over the session of its open
+        // tunnel so revocations of that tunnel reach us (stop() covers it anyway).
+        activeSession = VpnSessions.openTunnel.value ?: VpnSessions.ledger.newSession()
         activeInstanceName = profile.id
         activeDns = profile.enableMagicDns
+        activeManualRoutes = profile.manualRoutesOrNull
+        activeMtu = profile.mtu
         establishedIpv4Cidr = ipv4Cidr
-        establishedRoutes = routes
+        establishedRoutes = selectVpnRoutes(ipv4Cidr, routes, activeManualRoutes, activeDns)
         val state = if (ipv4Cidr.isNullOrBlank()) RuntimeState.STARTING else RuntimeState.RUNNING
         val tunDevice = if (ipv4Cidr.isNullOrBlank()) null else context.getString(R.string.vpn_device_name)
         return RuntimeStatus(state, profile.id, profile.tunMode, ipv4Cidr, tunDevice, null)
@@ -118,16 +169,20 @@ class VpnTunTransport(
      * Starts a TUN session for a core-managed instance (config-server mode).
      * The fd is attached once the instance's virtual IPv4 is resolved through
      * [establishWhenResolved]; [instanceName] is the core's instance name.
+     * [manualRoutes] are the delivered manual routes (null = off, empty = none).
      */
     fun startManaged(
         profile: EasyTierProfile,
         instanceName: String,
         enableMagicDns: Boolean,
         mtu: Int,
+        manualRoutes: List<String>? = null,
     ): RuntimeStatus {
         running = true
+        activeSession = VpnSessions.ledger.newSession()
         activeInstanceName = instanceName
         activeDns = enableMagicDns
+        activeManualRoutes = manualRoutes
         activeMtu = mtu
         establishedIpv4Cidr = null
         establishedRoutes = emptyList()
@@ -145,10 +200,16 @@ class VpnTunTransport(
         establishedRoutes = emptyList()
     }
 
-    fun establishWhenResolved(profile: EasyTierProfile, ipv4Cidr: String, routes: List<String>): RuntimeStatus {
+    /**
+     * Establishes (or re-establishes) the VPN once the virtual IPv4 is known.
+     * [peerRoutes] are the peer-advertised proxy_cidrs; the installed set is
+     * chosen by [selectVpnRoutes] (manual routes, own subnet, Magic DNS).
+     */
+    fun establishWhenResolved(profile: EasyTierProfile, ipv4Cidr: String, peerRoutes: List<String>): RuntimeStatus {
         if (!running) return mutableStatus.value
+        val routes = selectVpnRoutes(ipv4Cidr, peerRoutes, activeManualRoutes, activeDns)
         // Only re-establish the VPN interface when the address or routes actually change,
-        // avoiding redundant startForegroundService calls that race with stop().
+        // avoiding redundant startForegroundService calls.
         if (ipv4Cidr == establishedIpv4Cidr && routes == establishedRoutes) {
             return mutableStatus.value
         }
@@ -158,6 +219,7 @@ class VpnTunTransport(
             context,
             EasyTierVpnService.intent(
                 context,
+                session = activeSession,
                 instanceName = activeInstanceName ?: profile.id,
                 ipv4Cidr = ipv4Cidr,
                 routes = routes,
@@ -169,21 +231,64 @@ class VpnTunTransport(
             .also { mutableStatus.value = it }
     }
 
+    /**
+     * Closes the tunnel of every session started so far and returns once the
+     * service has released the fd (bounded by [STOP_TIMEOUT_MILLIS]).
+     *
+     * stopService() alone is not enough: the system keeps an established
+     * VpnService bound, so onDestroy never runs and the fd stays open. The
+     * service closes it itself on ACTION_STOP, which startService delivers after
+     * any pending START. A START that has not been delivered yet finds its
+     * session marked stopped and exits without establishing anything; a later
+     * start() gets a newer session that this stop never touches.
+     */
     override suspend fun stop() {
         running = false
         establishedIpv4Cidr = null
         establishedRoutes = emptyList()
-        context.stopService(Intent(context, EasyTierVpnService::class.java))
+        val stopThrough = VpnSessions.ledger.lastIssued()
+        // Mark first: whatever the service processes from now on is already stale.
+        VpnSessions.ledger.markStopped(stopThrough)
+        // No live service instance: nothing is open, and a START still in flight
+        // will see the mark (onCreate publishes the instance before any START runs).
+        if (VpnSessions.service != null || VpnSessions.openTunnel.value != null) {
+            requestServiceStop(stopThrough)
+            val closed = withTimeoutOrNull(STOP_TIMEOUT_MILLIS) {
+                VpnSessions.openTunnel.first { it == null || it > stopThrough }
+            }
+            if (closed == null) Log.w(TAG, "stop: the VPN service did not close the tunnel in time")
+        }
         mutableStatus.value = RuntimeStatus.Stopped
     }
 
-    private fun startPrepared(profile: EasyTierProfile, ipv4Cidr: String?, routes: List<String>): RuntimeStatus {
-        if (ipv4Cidr == null) return RuntimeStatus(RuntimeState.STARTING, profile.id, profile.tunMode, null, null, null)
-            .also { mutableStatus.value = it }
-        return establishWhenResolved(profile, ipv4Cidr, routes)
+    private fun requestServiceStop(stopThrough: Long) {
+        val delivered = try {
+            context.startService(EasyTierVpnService.stopIntent(context, stopThrough)) != null
+        } catch (e: IllegalStateException) {
+            // Background start restrictions.
+            Log.w(TAG, "stop: startService refused: ${e.message}")
+            false
+        } catch (e: SecurityException) {
+            Log.w(TAG, "stop: startService refused: ${e.message}")
+            false
+        }
+        if (!delivered) {
+            // Same process: stop the running instance directly on its main thread.
+            mainHandler.post { VpnSessions.service?.stopFromApp(stopThrough) }
+        }
     }
 
+    private fun startPrepared(profile: EasyTierProfile, ipv4Cidr: String?): RuntimeStatus {
+        if (ipv4Cidr == null) return RuntimeStatus(RuntimeState.STARTING, profile.id, profile.tunMode, null, null, null)
+            .also { mutableStatus.value = it }
+        return establishWhenResolved(profile, ipv4Cidr, emptyList())
+    }
+
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+
     private companion object {
+        const val TAG = "VpnTunTransport"
         const val DEFAULT_MTU = 1380
+        const val STOP_TIMEOUT_MILLIS = 3_000L
     }
 }

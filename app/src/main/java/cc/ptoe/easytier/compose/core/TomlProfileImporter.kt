@@ -115,6 +115,8 @@ object TomlProfileImporter {
                         )
                     },
                     manualRoutes = result.stringsOrEmpty("routes"),
+                    // A present `routes` key (even `[]`) means manual routes on.
+                    enableManualRoutes = result.hasArray("routes"),
                     exitNodes = result.stringsOrEmpty("exit_nodes"),
                     enableMagicDns = flags.boolOr("accept_dns", false),
                     tunMode = tunMode,
@@ -315,6 +317,8 @@ object TomlProfileImporter {
 
     private fun TomlTable?.longOr(key: String, default: Long): Long =
         if (this != null && isLong(key)) tolerant { getLong(key) } ?: default else default
+
+    private fun TomlTable?.hasArray(key: String): Boolean = this != null && isArray(key)
 
     private fun TomlTable?.stringsOrEmpty(key: String): List<String> {
         if (this == null || !isArray(key)) return emptyList()

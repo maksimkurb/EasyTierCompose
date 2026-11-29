@@ -17,6 +17,7 @@ import cc.ptoe.easytier.compose.data.isWebManaged
 import cc.ptoe.easytier.compose.data.mergeInto
 import cc.ptoe.easytier.compose.transport.root.RootTunTransport
 import cc.ptoe.easytier.compose.transport.vpn.VpnPermissionRequester
+import cc.ptoe.easytier.compose.transport.vpn.VpnTransportEvent
 import cc.ptoe.easytier.compose.transport.vpn.VpnTunTransport
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -59,6 +60,19 @@ class EasyTierRuntimeCoordinator private constructor(
     private var pollJob: Job? = null
     private val webBridge: WebConfigServerBridge = JniWebConfigServerBridge
     private var webSession: WebSession? = null
+
+    init {
+        // System revoke / service-side TUN failure of the running VPN session.
+        scope.launch { vpn.events.collect(::onVpnTransportEvent) }
+    }
+
+    private suspend fun onVpnTransportEvent(event: VpnTransportEvent) = mutex.withLock {
+        if (!vpn.isCurrent(event)) return@withLock
+        val profile = activeProfile?.takeIf { it.tunMode == TunMode.VPN_SERVICE } ?: return@withLock
+        Log.w(TAG, "VPN session ended by the system/service: ${event.javaClass.simpleName}")
+        stopLocked()
+        if (event is VpnTransportEvent.Failed) failure(profile, event.message)
+    }
 
     /**
      * Swaps the VPN permission requester. BootCompletedReceiver binds a no-op requester
@@ -178,6 +192,7 @@ class EasyTierRuntimeCoordinator private constructor(
         @Volatile var configVersion = 0
         @Volatile var primaryDns = false
         @Volatile var primaryMtu = DEFAULT_MTU
+        @Volatile var primaryManualRoutes: List<String>? = null
         var eventsJob: Job? = null
         val extraNames = mutableSetOf<String>()
 
@@ -245,6 +260,7 @@ class EasyTierRuntimeCoordinator private constructor(
                         instanceName = source.instanceName,
                         enableMagicDns = session.primaryDns,
                         mtu = session.primaryMtu,
+                        manualRoutes = session.primaryManualRoutes,
                     )
                 } else {
                     // No TUN to attach: the core-managed instance is the session.
@@ -377,6 +393,7 @@ class EasyTierRuntimeCoordinator private constructor(
                             session.lastSyncedAt = now
                             session.primaryDns = applied.enableMagicDns
                             session.primaryMtu = applied.mtu
+                            session.primaryManualRoutes = applied.manualRoutes
                             session.primaryRemoved = false
                             session.configVersion++
                             session.firstApplied.complete(Unit)
@@ -405,7 +422,7 @@ class EasyTierRuntimeCoordinator private constructor(
         if (!session.usingCache) return@withLock
         val instance = session.primaryInstance ?: return@withLock
         if (profile.tunMode == TunMode.VPN_SERVICE) {
-            vpn.startManaged(profile, instance, session.primaryDns, session.primaryMtu)
+            vpn.startManaged(profile, instance, session.primaryDns, session.primaryMtu, session.primaryManualRoutes)
             session.needsLocalRemoval = true
         } else {
             // No TUN to move: drop the cached fallback instance immediately.
@@ -778,8 +795,10 @@ class EasyTierRuntimeCoordinator private constructor(
             }
             TunMode.VPN_SERVICE -> {
                 publish(mutableStatus.value.copy(state = RuntimeState.STOPPING))
-                vpn.stop()
+                // Core first: the core does not own the fd (close_fd_on_drop(false)),
+                // so it must be gone before the fd number is closed and reused.
                 runCatching { EasyTierJni.retainNetworkInstance(null) }
+                vpn.stop()
             }
             TunMode.ROOT_TUN -> root.stop()
             null -> return mutableStatus.value.takeIf { it.state == RuntimeState.STOPPED } ?: RuntimeStatus.Stopped
