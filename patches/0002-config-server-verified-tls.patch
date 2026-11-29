@@ -1,0 +1,1104 @@
+From: EasyTierCompose <noreply@invalid>
+Subject: [PATCH] core: verified TLS and no token in logs for the config server
+
+REQUIRED patch for EasyTier-Core (pinned commit 81487c3), listed in
+patches/required.txt and applied by every Gradle build of the native library.
+
+Upstream, every wss:// client connection accepts any server certificate
+(SkipServerVerification), including the config-server connection that carries
+the access token (URL path) and the pushed network configuration. EasyTier's own
+wss listeners are self-signed, so verification cannot simply be switched on for
+everything. This patch:
+
+* Config-server connection only (web client, both the first dial and the
+  secure-tunnel redial): wss:// verifies the certificate chain against the
+  bundled Mozilla roots (webpki-roots via tokio_websockets::Connector, no
+  Cargo.toml/Cargo.lock change) and the URL's host name or IP literal (no
+  "localhost" fallback). Peer-to-peer wss:// keeps accepting self-signed
+  certificates (WsClientTls::AcceptAnyCert).
+* An https:// config-server URL (HTTP endpoint discovery) may only resolve to
+  further https:// hops and finally to wss://; http, txt, srv, ws, tcp, udp, ...
+  targets (from a redirect, a query parameter or the body) are refused at every
+  hop. Other config-server schemes resolve as before.
+* The token is kept out of logs and errors: the "connected to config server"
+  log prints scheme://host:port/<redacted>, the tunnel handed to the core
+  reports a redacted remote_addr, dial errors have the URL and token removed,
+  and ConfigServerEndpoint's Debug output is redacted.
+
+Tests: websocket.rs (verified rejects the self-signed listener and a trusted
+chain for the wrong host, accepts a trusted chain for an IP literal; unverified
+still accepts the self-signed listener), protocol.rs (config-server upgrader
+verifies, peer upgrader does not), manual/mod.rs (https downgrade refused at
+every hop), web_client tests (end-to-end connector + redaction).
+
+---
+diff --git a/easytier-core/src/connectivity/manual/mod.rs b/easytier-core/src/connectivity/manual/mod.rs
+index 20f84691..8d39b120 100644
+--- a/easytier-core/src/connectivity/manual/mod.rs
++++ b/easytier-core/src/connectivity/manual/mod.rs
+@@ -130,6 +130,7 @@ where
+     protocol: Arc<dyn ClientProtocolUpgrader<<H as VirtualTcpSocketFactory>::Socket>>,
+     options: ManualConnectorOptions,
+     ring_registry: Option<Arc<RingTunnelRegistry>>,
++    require_secure_https_discovery: bool,
+ }
+ 
+ impl<H> ManualTunnelConnector<H>
+@@ -150,6 +151,7 @@ where
+             protocol,
+             options,
+             ring_registry: None,
++            require_secure_https_discovery: false,
+         }
+     }
+ 
+@@ -158,6 +160,16 @@ where
+         self
+     }
+ 
++    /// When a requested URL is `https://`, accept only `https://` discovery hops and a
++    /// final `wss://` target (refuse `http`, `txt`, `srv`, `ws`, `tcp`, `udp`, ...).
++    /// Without this, HTTPS discovery may resolve to any transport. Requested URLs with
++    /// other schemes are not affected. The `https://` fetch itself always verifies the
++    /// certificate; whether the final `wss://` target is verified is up to `protocol`.
++    pub fn require_secure_https_discovery(mut self) -> Self {
++        self.require_secure_https_discovery = true;
++        self
++    }
++
+     pub async fn connect(
+         &self,
+         requested_url: Url,
+@@ -167,6 +179,7 @@ where
+         let endpoint = resolve_manual_endpoint(
+             self.endpoint_resolver.as_ref(),
+             convert_idn_to_ascii(requested_url.clone())?,
++            self.require_secure_https_discovery,
+         )
+         .await?;
+         if endpoint.url.scheme() == "ring" {
+@@ -599,7 +612,9 @@ fn client_url_is_alive(peer_manager: &PeerManagerCore, url: &Url) -> bool {
+ async fn resolve_manual_endpoint(
+     resolver: &dyn ManualEndpointResolver,
+     requested_url: Url,
++    require_secure_https: bool,
+ ) -> anyhow::Result<ResolvedManualEndpoint> {
++    let secure_chain = require_secure_https && requested_url.scheme() == "https";
+     let mut url = requested_url;
+     let mut tunnel_prefixes = Vec::new();
+     let mut visited = BTreeSet::new();
+@@ -607,6 +622,14 @@ async fn resolve_manual_endpoint(
+         if !visited.insert(url.clone()) {
+             anyhow::bail!("manual endpoint resolution cycle detected at {url}");
+         }
++        if secure_chain && !matches!(url.scheme(), "https" | "wss") {
++            // The URL itself is not printed: it may carry an access token.
++            anyhow::bail!(
++                "refusing insecure {}:// endpoint resolved from https:// discovery; \
++                 only https:// and wss:// are allowed",
++                url.scheme()
++            );
++        }
+         if ManualTransport::from_url(&url).is_ok() {
+             return Ok(ResolvedManualEndpoint {
+                 url,
+@@ -767,6 +790,7 @@ where
+         resolve_manual_endpoint(
+             data.endpoint_resolver.as_ref(),
+             convert_idn_to_ascii(requested_url.clone())?,
++            false,
+         ),
+     )
+     .await?;
+@@ -1205,11 +1229,89 @@ mod tests {
+         assert!(validate_manual_url(&"http://127.0.0.1:1".parse().unwrap()).is_ok());
+     }
+ 
++    /// Resolves `https://<host>/` according to the host name.
++    struct HttpsChainResolver;
++
++    #[async_trait]
++    impl ManualEndpointResolver for HttpsChainResolver {
++        async fn resolve_endpoint(&self, url: &Url) -> anyhow::Result<Url> {
++            let target = match url.host_str().unwrap_or_default() {
++                "hop.example" => "https://final.example/",
++                "final.example" => "wss://panel.example/ws/secret-token",
++                "to-ws.example" => "ws://panel.example/ws/secret-token",
++                "to-http.example" => "http://plain.example/",
++                "to-tcp.example" => "tcp://panel.example:11020",
++                "to-udp.example" => "udp://panel.example:11020",
++                "to-txt.example" => "txt://panel.example",
++                "redirect-to-ws.example" => "https://to-ws.example/",
++                host => anyhow::bail!("unexpected host: {host}"),
++            };
++            Ok(target.parse().unwrap())
++        }
++    }
++
++    #[tokio::test]
++    async fn secure_https_discovery_accepts_https_hops_and_wss_target() {
++        let endpoint = resolve_manual_endpoint(
++            &HttpsChainResolver,
++            "https://hop.example/".parse().unwrap(),
++            true,
++        )
++        .await
++        .unwrap();
++        assert_eq!(endpoint.url.as_str(), "wss://panel.example/ws/secret-token");
++        assert_eq!(endpoint.tunnel_prefixes, ["https", "https"]);
++    }
++
++    #[tokio::test]
++    async fn secure_https_discovery_rejects_downgrades_at_every_hop() {
++        for start in [
++            "https://to-ws.example/",
++            "https://to-http.example/",
++            "https://to-tcp.example/",
++            "https://to-udp.example/",
++            "https://to-txt.example/",
++            "https://redirect-to-ws.example/",
++        ] {
++            let error = resolve_manual_endpoint(&HttpsChainResolver, start.parse().unwrap(), true)
++                .await
++                .unwrap_err()
++                .to_string();
++            assert!(error.contains("refusing insecure"), "{start}: {error}");
++            assert!(!error.contains("secret-token"), "{start}: {error}");
++        }
++    }
++
++    #[tokio::test]
++    async fn https_discovery_downgrade_is_unchanged_without_the_policy() {
++        let endpoint = resolve_manual_endpoint(
++            &HttpsChainResolver,
++            "https://to-ws.example/".parse().unwrap(),
++            false,
++        )
++        .await
++        .unwrap();
++        assert_eq!(endpoint.url.scheme(), "ws");
++    }
++
++    #[tokio::test]
++    async fn secure_https_policy_ignores_non_https_requests() {
++        let endpoint = resolve_manual_endpoint(
++            &ChainedEndpointResolver,
++            "http://discovery.example".parse().unwrap(),
++            true,
++        )
++        .await
++        .unwrap();
++        assert_eq!(endpoint.url.as_str(), "tcp://peer.example:12000");
++    }
++
+     #[tokio::test]
+     async fn manual_endpoint_resolution_preserves_the_discovery_chain() {
+         let endpoint = resolve_manual_endpoint(
+             &ChainedEndpointResolver,
+             "http://discovery.example".parse().unwrap(),
++            false,
+         )
+         .await
+         .unwrap();
+@@ -1223,6 +1325,7 @@ mod tests {
+         let error = resolve_manual_endpoint(
+             &CyclingEndpointResolver,
+             "http://discovery.example".parse().unwrap(),
++            false,
+         )
+         .await
+         .unwrap_err();
+diff --git a/easytier-core/src/management/full/mod.rs b/easytier-core/src/management/full/mod.rs
+index 2a29358e..796e6edb 100644
+--- a/easytier-core/src/management/full/mod.rs
++++ b/easytier-core/src/management/full/mod.rs
+@@ -49,7 +49,10 @@ pub use process_rpc::{
+ };
+ #[cfg(target_os = "wasi")]
+ pub(crate) use web_client::WebClientBackend;
+-pub use web_client::{ConfigServerEndpoint, WebClient, WebClientConfig};
++pub use web_client::{
++    ConfigServerEndpoint, REDACTED, WebClient, WebClientConfig, redact_config_server_url,
++    redact_token,
++};
+ 
+ #[cfg(feature = "management")]
+ pub use super::instance_rpc::full::call_instance_json_rpc;
+diff --git a/easytier-core/src/management/full/web_client.rs b/easytier-core/src/management/full/web_client.rs
+index ef0e2375..1ac82a8d 100644
+--- a/easytier-core/src/management/full/web_client.rs
++++ b/easytier-core/src/management/full/web_client.rs
+@@ -43,11 +43,52 @@ async fn connect_config_server(
+         .map_err(|_| anyhow::anyhow!("config-server connection timed out after {timeout:?}"))?
+ }
+ 
++/// Placeholder that replaces the access token in logs and error messages.
++pub const REDACTED: &str = "<redacted>";
++
++/// `scheme://host[:port]` plus `/<redacted>` when the URL has a path, query or
++/// fragment. User info is dropped. For `ws`/`wss` config-server URLs the last path
++/// segment is the access token, so the full URL must never be logged.
++pub fn redact_config_server_url(url: &Url) -> String {
++    let mut out = format!("{}://", url.scheme());
++    if let Some(host) = url.host_str() {
++        out.push_str(host);
++    }
++    if let Some(port) = url.port() {
++        out.push_str(&format!(":{port}"));
++    }
++    if !matches!(url.path(), "" | "/") || url.query().is_some() || url.fragment().is_some() {
++        out.push('/');
++        out.push_str(REDACTED);
++    }
++    out
++}
++
++/// Replaces every occurrence of `token` in `text` with [`REDACTED`].
++pub fn redact_token(text: &str, token: &str) -> String {
++    if token.is_empty() {
++        text.to_owned()
++    } else {
++        text.replace(token, REDACTED)
++    }
++}
++
+ /// Normalized config-server endpoint and authentication token.
+-#[derive(Debug, Clone, PartialEq, Eq)]
++#[derive(Clone, PartialEq, Eq)]
+ pub struct ConfigServerEndpoint {
+     connect_url: Url,
+     token: String,
++    /// The token as it appears in the URL (percent-encoded).
++    raw_token: String,
++}
++
++impl std::fmt::Debug for ConfigServerEndpoint {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("ConfigServerEndpoint")
++            .field("connect_url", &self.redacted_url())
++            .field("token", &REDACTED)
++            .finish()
++    }
+ }
+ 
+ impl ConfigServerEndpoint {
+@@ -58,9 +99,13 @@ impl ConfigServerEndpoint {
+             anyhow::bail!("unsupported config server scheme: {}", endpoint.scheme());
+         }
+ 
+-        let token = endpoint
++        let raw_token = endpoint
+             .path_segments()
+             .and_then(|mut segments| segments.next_back())
++            .unwrap_or_default()
++            .to_owned();
++        let token = Some(raw_token.as_str())
++            .filter(|segment| !segment.is_empty())
+             .map(|segment| percent_encoding::percent_decode_str(segment).decode_utf8())
+             .transpose()
+             .map_err(|error| anyhow::anyhow!("failed to decode config server token: {error}"))?
+@@ -74,7 +119,24 @@ impl ConfigServerEndpoint {
+         if !matches!(connect_url.scheme(), "ws" | "wss") {
+             connect_url.set_path("");
+         }
+-        Ok(Self { connect_url, token })
++        Ok(Self {
++            connect_url,
++            token,
++            raw_token,
++        })
++    }
++
++    /// The connect URL with the token (and any other path or query) redacted.
++    pub fn redacted_url(&self) -> String {
++        redact_config_server_url(&self.connect_url)
++    }
++
++    /// Removes the connect URL and the token (decoded and as written in the URL)
++    /// from `text`, e.g. an error message that embeds the URL.
++    pub fn redact(&self, text: &str) -> String {
++        let text = text.replace(self.connect_url.as_str(), &self.redacted_url());
++        let text = redact_token(&text, &self.raw_token);
++        redact_token(&text, &self.token)
+     }
+ 
+     pub fn connect_url(&self) -> &Url {
+@@ -232,6 +294,7 @@ async fn web_client_routine(
+         let connection = match connect_config_server(connector.as_ref(), CONNECT_TIMEOUT).await {
+             Ok(connection) => connection,
+             Err(error) => {
++                let error = redact_token(&format!("{error:#}"), &controller.config.token);
+                 tracing::warn!(%error, "failed to connect to config server; retrying");
+                 time::sleep(RETRY_INTERVAL).await;
+                 continue;
+@@ -239,7 +302,11 @@ async fn web_client_routine(
+         };
+ 
+         connected.store(true, Ordering::Release);
+-        tracing::info!(?connection, "connected to config server");
++        tracing::info!(
++            remote = %redact_config_server_url(&connector.remote_url()),
++            tunnel_type = connection.info().map(|info| info.tunnel_type).unwrap_or_default(),
++            "connected to config server"
++        );
+         let mut session = WebClientSession::new(connection, controller.clone());
+         let support_encryption = match time::timeout(FEATURE_TIMEOUT, session.get_feature()).await {
+             Ok(Ok(feature)) => feature.support_encryption,
+@@ -260,6 +327,7 @@ async fn web_client_routine(
+                 Ok(connection) => connection,
+                 Err(error) => {
+                     connected.store(false, Ordering::Release);
++                    let error = redact_token(&format!("{error:#}"), &controller.config.token);
+                     tracing::warn!(%error, "failed to reconnect secure config-server tunnel");
+                     time::sleep(RETRY_INTERVAL).await;
+                     continue;
+@@ -269,6 +337,7 @@ async fn web_client_routine(
+                 Ok(connection) => connection,
+                 Err(error) => {
+                     connected.store(false, Ordering::Release);
++                    let error = redact_token(&format!("{error:#}"), &controller.config.token);
+                     tracing::warn!(%error, "config-server secure handshake failed");
+                     time::sleep(RETRY_INTERVAL).await;
+                     continue;
+@@ -381,7 +450,8 @@ impl WebClientSession {
+                         tracing::debug!(?response, "config-server heartbeat response");
+                     }
+                     Err(error) => {
+-                        tracing::error!(?error, "config-server heartbeat failed");
++                        let error = redact_token(&format!("{error:?}"), &token);
++                        tracing::error!(%error, "config-server heartbeat failed");
+                         break;
+                     }
+                 }
+@@ -502,4 +572,34 @@ mod tests {
+     fn endpoint_rejects_an_empty_token() {
+         assert!(ConfigServerEndpoint::parse("udp://example.com", |_| true).is_err());
+     }
++
++    #[test]
++    fn redacted_url_keeps_scheme_host_and_port_only() {
++        let url: Url = "wss://user:pw@panel.example:8443/ws/s3cr%2Ft?x=1"
++            .parse()
++            .unwrap();
++        assert_eq!(
++            redact_config_server_url(&url),
++            "wss://panel.example:8443/<redacted>"
++        );
++        let url: Url = "https://[2001:db8::1]/".parse().unwrap();
++        assert_eq!(redact_config_server_url(&url), "https://[2001:db8::1]");
++    }
++
++    #[test]
++    fn endpoint_debug_and_redact_hide_the_token() {
++        let endpoint =
++            ConfigServerEndpoint::parse("wss://panel.example/ws/team%2Ftoken", |_| true).unwrap();
++        let debug = format!("{endpoint:?}");
++        assert!(!debug.contains("team"), "{debug}");
++        assert!(debug.contains("wss://panel.example/<redacted>"), "{debug}");
++
++        let message = "connect wss://panel.example/ws/team%2Ftoken failed; token team/token; raw team%2Ftoken";
++        let redacted = endpoint.redact(message);
++        assert!(!redacted.contains("team"), "{redacted}");
++        assert!(
++            redacted.contains("wss://panel.example/<redacted>"),
++            "{redacted}"
++        );
++    }
+ }
+diff --git a/easytier-core/src/management/mod.rs b/easytier-core/src/management/mod.rs
+index 9f948d40..4f929613 100644
+--- a/easytier-core/src/management/mod.rs
++++ b/easytier-core/src/management/mod.rs
+@@ -35,9 +35,10 @@ pub use full::remote_client;
+ #[cfg(feature = "web-client")]
+ pub use full::{
+     ConfigFileStorage, ConfigPatchPersistence, ConfigServerEndpoint, InstanceMutationHooks,
+-    InstanceMutationResult, ProcessManagement, ProcessManagementRpc, UnsupportedConfigFileStorage,
+-    WebClient, WebClientConfig, apply_config_patch, config_source_from_rpc, config_source_to_rpc,
+-    network_instance_running_info,
++    InstanceMutationResult, ProcessManagement, ProcessManagementRpc, REDACTED,
++    UnsupportedConfigFileStorage, WebClient, WebClientConfig, apply_config_patch,
++    config_source_from_rpc, config_source_to_rpc, network_instance_running_info,
++    redact_config_server_url, redact_token,
+ };
+ #[cfg(feature = "management")]
+ pub use full::{
+diff --git a/easytier/src/instance/composition.rs b/easytier/src/instance/composition.rs
+index e8484ff8..233bb359 100644
+--- a/easytier/src/instance/composition.rs
++++ b/easytier/src/instance/composition.rs
+@@ -36,6 +36,8 @@ use super::host::{NativeInstanceHost, native_instance_host};
+ use crate::gateway::kcp_proxy::KcpProxyService;
+ #[cfg(feature = "quic")]
+ use crate::gateway::quic_proxy::QuicProxyService;
++#[cfg(feature = "web-client")]
++use crate::tunnel::protocol::runtime_config_server_protocol_upgrader;
+ use crate::tunnel::protocol::{runtime_client_protocol_upgrader, runtime_server_protocol_upgrader};
+ #[cfg(any(feature = "kcp", feature = "quic"))]
+ use easytier_core::gateway::proxy::wrapped_transport::WrappedTransportEngine;
+@@ -265,6 +267,9 @@ fn configure_runtime_core_host_adapters(
+     adapters
+ }
+ 
++/// Connector for the config-server client (its only caller). `wss://` verifies the
++/// server certificate chain and host name, and an `https://` endpoint may only
++/// resolve to further `https://` discovery hops or to a `wss://` target.
+ #[cfg(feature = "web-client")]
+ pub(crate) fn runtime_one_shot_manual_connector(
+     global_ctx: ArcGlobalCtx,
+@@ -276,14 +281,16 @@ pub(crate) fn runtime_one_shot_manual_connector(
+     let runtime_dns = native_host_runtime();
+     let dns: Arc<dyn DnsResolver> = runtime_dns.clone();
+     let dns_records: Arc<dyn DnsRecordResolver> = runtime_dns;
+-    Ok(process_runtime.manual_connector(
+-        host,
+-        dns,
+-        dns_records,
+-        runtime_client_protocol_upgrader(global_ctx.clone()),
+-        normalized.connectivity.endpoint_discovery,
+-        normalized.connectivity.manual,
+-    ))
++    Ok(process_runtime
++        .manual_connector(
++            host,
++            dns,
++            dns_records,
++            runtime_config_server_protocol_upgrader(global_ctx.clone()),
++            normalized.connectivity.endpoint_discovery,
++            normalized.connectivity.manual,
++        )
++        .require_secure_https_discovery())
+ }
+ 
+ #[cfg(test)]
+diff --git a/easytier/src/tunnel/protocol.rs b/easytier/src/tunnel/protocol.rs
+index 1666cd4b..ff30a486 100644
+--- a/easytier/src/tunnel/protocol.rs
++++ b/easytier/src/tunnel/protocol.rs
+@@ -50,6 +50,25 @@ pub(crate) fn runtime_client_protocol_upgrader(
+     ))
+ }
+ 
++/// Client protocol upgrader for the config-server connection: identical to
++/// [`runtime_client_protocol_upgrader`] except that `wss://` verifies the server
++/// certificate chain (webpki roots) and host name. Peer connections keep using
++/// [`runtime_client_protocol_upgrader`], because EasyTier listeners are self-signed.
++#[cfg_attr(not(feature = "web-client"), allow(dead_code))]
++pub(crate) fn runtime_config_server_protocol_upgrader(
++    global_ctx: ArcGlobalCtx,
++) -> Arc<dyn ClientProtocolUpgrader<RuntimeTcpSocket>> {
++    Arc::new(CoreClientProtocolUpgrader::with_external(
++        CoreClientProtocolConfig {
++            unix: cfg!(unix),
++            faketcp: cfg!(feature = "faketcp"),
++        },
++        Arc::new(RuntimeClientProtocolUpgrader {
++            adapters: adapters::config_server_client_adapters(&global_ctx),
++        }),
++    ))
++}
++
+ pub(crate) fn runtime_server_protocol_upgrader(
+     global_ctx: ArcGlobalCtx,
+ ) -> Arc<dyn ServerProtocolUpgrader<RuntimeTcpSocket>> {
+@@ -224,6 +243,50 @@ mod tests {
+         assert_eq!(server.supports_scheme("quic"), cfg!(feature = "quic"));
+     }
+ 
++    #[cfg(feature = "websocket")]
++    #[tokio::test]
++    async fn config_server_upgrader_verifies_wss_and_peer_upgrader_does_not() {
++        let global_ctx = get_mock_global_ctx();
++        let config_server = runtime_config_server_protocol_upgrader(global_ctx.clone());
++        let peer = runtime_client_protocol_upgrader(global_ctx.clone());
++        assert_eq!(
++            config_server.connect_timeout("wss"),
++            peer.connect_timeout("wss")
++        );
++
++        for (client, expect_ok) in [(config_server, false), (peer, true)] {
++            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
++                .await
++                .unwrap();
++            let addr = listener.local_addr().unwrap();
++            let url: url::Url = format!("wss://{addr}").parse().unwrap();
++            let server = runtime_server_protocol_upgrader(global_ctx.clone());
++            let server_url = url.clone();
++            let server_task = tokio::spawn(async move {
++                let (socket, _) = listener.accept().await.unwrap();
++                let _ = server
++                    .upgrade_tcp(RuntimeTcpSocket::new(socket), server_url)
++                    .await;
++            });
++            let socket = tokio::net::TcpStream::connect(addr).await.unwrap();
++            let result = client
++                .upgrade_client(ConnectedTransport::Tcp(RuntimeTcpSocket::new(socket)), url)
++                .await;
++            match (result, expect_ok) {
++                (Ok(_), true) => {}
++                (Err(error), false) => assert!(
++                    error
++                        .to_string()
++                        .contains("TLS certificate verification failed"),
++                    "{error:#}"
++                ),
++                (Ok(_), false) => panic!("config-server upgrader accepted a self-signed listener"),
++                (Err(error), true) => panic!("peer upgrader rejected the listener: {error:#}"),
++            }
++            server_task.abort();
++        }
++    }
++
+     #[cfg(feature = "websocket")]
+     #[rstest::rstest]
+     #[case("ws")]
+diff --git a/easytier/src/tunnel/protocol/adapters/mod.rs b/easytier/src/tunnel/protocol/adapters/mod.rs
+index b1039728..11a63dc8 100644
+--- a/easytier/src/tunnel/protocol/adapters/mod.rs
++++ b/easytier/src/tunnel/protocol/adapters/mod.rs
+@@ -28,6 +28,23 @@ pub(super) fn client_adapters(global_ctx: &ArcGlobalCtx) -> Vec<ClientAdapter> {
+     .collect()
+ }
+ 
++/// Same adapters as [`client_adapters`], except that `wss://` verifies the server
++/// certificate chain and host name. Only the config-server client uses this.
++#[cfg_attr(not(feature = "web-client"), allow(dead_code))]
++pub(super) fn config_server_client_adapters(global_ctx: &ArcGlobalCtx) -> Vec<ClientAdapter> {
++    let _ = global_ctx;
++    [
++        #[cfg(feature = "websocket")]
++        websocket::config_server_client_adapter(global_ctx),
++        #[cfg(feature = "wireguard")]
++        wireguard::client_adapter(global_ctx),
++        #[cfg(feature = "quic")]
++        quic::client_adapter(global_ctx),
++    ]
++    .into_iter()
++    .collect()
++}
++
+ pub(super) fn server_adapters(global_ctx: &ArcGlobalCtx) -> Vec<ServerAdapter> {
+     let _ = global_ctx;
+     [
+diff --git a/easytier/src/tunnel/protocol/adapters/websocket.rs b/easytier/src/tunnel/protocol/adapters/websocket.rs
+index 891f2b2b..4bac360b 100644
+--- a/easytier/src/tunnel/protocol/adapters/websocket.rs
++++ b/easytier/src/tunnel/protocol/adapters/websocket.rs
+@@ -17,25 +17,40 @@ use crate::{
+     common::global_ctx::ArcGlobalCtx,
+     socket::tcp::RuntimeTcpSocket,
+     tunnel::websocket::{
+-        CONNECT_TIMEOUT, SERVER_HANDSHAKE_TIMEOUT, upgrade_accepted, upgrade_connected,
++        CONNECT_TIMEOUT, SERVER_HANDSHAKE_TIMEOUT, WsClientTls, upgrade_accepted, upgrade_connected,
+     },
+ };
+ 
+ use super::{ClientAdapter, ServerAdapter};
+ 
+-#[derive(Default)]
+-struct WebSocketAdapter;
++struct WebSocketAdapter {
++    tls: WsClientTls,
++}
+ 
+ fn supports_scheme(scheme: &str) -> bool {
+     matches!(scheme, "ws" | "wss")
+ }
+ 
++/// Peer-to-peer client: accepts the self-signed certificates of EasyTier listeners.
+ pub(super) fn client_adapter(_global_ctx: &ArcGlobalCtx) -> ClientAdapter {
+-    Arc::new(WebSocketAdapter)
++    Arc::new(WebSocketAdapter {
++        tls: WsClientTls::AcceptAnyCert,
++    })
++}
++
++/// Config-server client: `wss://` verifies the certificate chain and host name.
++#[cfg_attr(not(feature = "web-client"), allow(dead_code))]
++pub(super) fn config_server_client_adapter(_global_ctx: &ArcGlobalCtx) -> ClientAdapter {
++    Arc::new(WebSocketAdapter {
++        tls: WsClientTls::Verified,
++    })
+ }
+ 
+ pub(super) fn server_adapter(_global_ctx: &ArcGlobalCtx) -> ServerAdapter {
+-    Arc::new(WebSocketAdapter)
++    // Server side has no client verification; the TLS mode is irrelevant here.
++    Arc::new(WebSocketAdapter {
++        tls: WsClientTls::AcceptAnyCert,
++    })
+ }
+ 
+ #[async_trait]
+@@ -56,7 +71,7 @@ impl ClientProtocolUpgrader<RuntimeTcpSocket> for WebSocketAdapter {
+         let ConnectedTransport::Tcp(socket) = connected else {
+             anyhow::bail!("WebSocket protocol requires a TCP transport");
+         };
+-        Ok(upgrade_connected(socket, requested_url).await?)
++        Ok(upgrade_connected(socket, requested_url, self.tls).await?)
+     }
+ }
+ 
+diff --git a/easytier/src/tunnel/websocket.rs b/easytier/src/tunnel/websocket.rs
+index 96d4d9dd..6825a5ae 100644
+--- a/easytier/src/tunnel/websocket.rs
++++ b/easytier/src/tunnel/websocket.rs
+@@ -361,9 +361,88 @@ impl easytier_core::socket::SocketListener for WsTunnelListener {
+     }
+ }
+ 
++/// How a client-side `wss://` connection authenticates the server.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum WsClientTls {
++    /// Accept any server certificate. EasyTier's own wss listeners present a freshly
++    /// generated self-signed certificate (see [`get_insecure_tls_cert`]), so peer-to-peer
++    /// links cannot be verified. This is the upstream behaviour.
++    AcceptAnyCert,
++    /// Verify the certificate chain against the bundled Mozilla root store
++    /// (`webpki-roots`, via `tokio_websockets::Connector`) and the host name or IP
++    /// address of the URL. Used for the config-server connection, which carries the
++    /// access token and the network configuration.
++    Verified,
++}
++
++/// TLS connector for [`WsClientTls::Verified`], built once per process.
++fn verified_tls_connector() -> Result<&'static tokio_websockets::Connector, TunnelError> {
++    static CONNECTOR: std::sync::OnceLock<tokio_websockets::Connector> = std::sync::OnceLock::new();
++    if let Some(connector) = CONNECTOR.get() {
++        return Ok(connector);
++    }
++    init_crypto_provider();
++    let connector = tokio_websockets::Connector::new().map_err(|error| {
++        TunnelError::InternalError(format!("failed to create TLS connector: {error}"))
++    })?;
++    if matches!(connector, tokio_websockets::Connector::Plain) {
++        return Err(TunnelError::InternalError(
++            "websocket TLS support is not compiled in".to_owned(),
++        ));
++    }
++    Ok(CONNECTOR.get_or_init(|| connector))
++}
++
++/// Server name to verify the certificate against: the URL's DNS name or IP literal.
++/// Unlike the peer path there is no `localhost` fallback.
++fn verified_server_name(url: &url::Url) -> Result<String, TunnelError> {
++    match url.host() {
++        Some(url::Host::Domain(domain)) => Ok(domain.to_owned()),
++        Some(url::Host::Ipv4(ip)) => Ok(ip.to_string()),
++        Some(url::Host::Ipv6(ip)) => Ok(ip.to_string()),
++        None => Err(TunnelError::InvalidAddr("wss URL has no host".to_owned())),
++    }
++}
++
++fn verified_tls_error(error: tokio_websockets::Error) -> TunnelError {
++    let rustls_error = match &error {
++        tokio_websockets::Error::Io(io) => io
++            .get_ref()
++            .and_then(|inner| inner.downcast_ref::<rustls::Error>()),
++        tokio_websockets::Error::Rustls(inner) => Some(inner),
++        _ => None,
++    };
++    match rustls_error {
++        Some(inner @ rustls::Error::InvalidCertificate(_)) => {
++            TunnelError::ProtocolError(format!("TLS certificate verification failed: {inner}"))
++        }
++        Some(inner) => TunnelError::ProtocolError(format!("TLS handshake failed: {inner}")),
++        None => TunnelError::ProtocolError(format!("TLS handshake failed: {error}")),
++    }
++}
++
+ pub(crate) async fn upgrade_connected<S>(
+     stream: S,
+     remote_url: url::Url,
++    tls: WsClientTls,
++) -> Result<Box<dyn Tunnel>, TunnelError>
++where
++    S: VirtualTcpSocket,
++{
++    let verified = match tls {
++        WsClientTls::AcceptAnyCert => None,
++        WsClientTls::Verified if is_wss(&remote_url)? => Some(verified_tls_connector()?),
++        WsClientTls::Verified => None,
++    };
++    upgrade_connected_with(stream, remote_url, verified).await
++}
++
++/// `verified`: `None` keeps the upstream accept-any-certificate behaviour, `Some`
++/// verifies chain and host name with the given connector.
++async fn upgrade_connected_with<S>(
++    stream: S,
++    remote_url: url::Url,
++    verified: Option<&tokio_websockets::Connector>,
+ ) -> Result<Box<dyn Tunnel>, TunnelError>
+ where
+     S: VirtualTcpSocket,
+@@ -388,15 +467,23 @@ where
+ 
+     let client = ClientBuilder::from_uri(http::Uri::try_from(remote_url.to_string()).unwrap())
+         .max_headers(128);
+-    let stream: MaybeTlsStream<S> = if is_wss {
+-        init_crypto_provider();
+-        let tls = tokio_rustls::TlsConnector::from(Arc::new(get_insecure_tls_client_config()));
+-        let sni = remote_url.domain().unwrap_or("localhost").to_owned();
+-        let server_name = rustls::pki_types::ServerName::try_from(sni)
+-            .map_err(|_| TunnelError::InvalidProtocol("Invalid SNI".to_owned()))?;
+-        MaybeTlsStream::Rustls(tls.connect(server_name, stream).await?)
+-    } else {
+-        MaybeTlsStream::Plain(stream)
++    let stream: MaybeTlsStream<S> = match (is_wss, verified) {
++        (true, Some(connector)) => {
++            let server_name = verified_server_name(&remote_url)?;
++            connector
++                .wrap(&server_name, stream)
++                .await
++                .map_err(verified_tls_error)?
++        }
++        (true, None) => {
++            init_crypto_provider();
++            let tls = tokio_rustls::TlsConnector::from(Arc::new(get_insecure_tls_client_config()));
++            let sni = remote_url.domain().unwrap_or("localhost").to_owned();
++            let server_name = rustls::pki_types::ServerName::try_from(sni)
++                .map_err(|_| TunnelError::InvalidProtocol("Invalid SNI".to_owned()))?;
++            MaybeTlsStream::Rustls(tls.connect(server_name, stream).await?)
++        }
++        (false, _) => MaybeTlsStream::Plain(stream),
+     };
+ 
+     let (client, _) = client.connect_on(stream).await.map_err(websocket_error)?;
+@@ -472,6 +559,184 @@ pub mod tests {
+         assert!(sink.inner.close_called);
+     }
+ 
++    /// Starts an EasyTier wss listener (self-signed `localhost` certificate) and keeps
++    /// accepting in the background.
++    async fn spawn_easytier_wss_listener() -> (u16, tokio::task::JoinHandle<()>) {
++        let mut listener = WsTunnelListener::new("wss://127.0.0.1:0".parse().unwrap());
++        listener.listen().await.unwrap();
++        let port = listener.local_url().port().unwrap();
++        let task = tokio::spawn(async move {
++            let mut accepted = Vec::new();
++            while let Ok(tunnel) = listener.accept().await {
++                accepted.push(tunnel);
++            }
++        });
++        (port, task)
++    }
++
++    async fn dial(port: u16) -> RuntimeTcpSocket {
++        RuntimeTcpSocket::new(
++            tokio::net::TcpStream::connect(("127.0.0.1", port))
++                .await
++                .unwrap(),
++        )
++    }
++
++    #[tokio::test]
++    async fn verified_wss_rejects_easytier_self_signed_listener() {
++        let (port, server) = spawn_easytier_wss_listener().await;
++        // Both the IP literal and the name in the self-signed certificate are refused:
++        // the certificate does not chain to a trusted root.
++        for host in ["127.0.0.1", "localhost"] {
++            let url: url::Url = format!("wss://{host}:{port}/ws/secret-token")
++                .parse()
++                .unwrap();
++            let error = upgrade_connected(dial(port).await, url, WsClientTls::Verified)
++                .await
++                .err()
++                .unwrap_or_else(|| panic!("{host}: self-signed certificate was accepted"))
++                .to_string();
++            assert!(
++                error.contains("TLS certificate verification failed"),
++                "{host}: {error}"
++            );
++            assert!(!error.contains("secret-token"), "{error}");
++        }
++        server.abort();
++    }
++
++    #[tokio::test]
++    async fn unverified_wss_still_accepts_easytier_self_signed_listener() {
++        let (port, server) = spawn_easytier_wss_listener().await;
++        for host in ["127.0.0.1", "localhost"] {
++            let url: url::Url = format!("wss://{host}:{port}/").parse().unwrap();
++            upgrade_connected(dial(port).await, url, WsClientTls::AcceptAnyCert)
++                .await
++                .unwrap_or_else(|error| panic!("{host}: {error}"));
++        }
++        server.abort();
++    }
++
++    #[tokio::test]
++    async fn verified_mode_does_not_affect_plain_ws() {
++        let mut listener = WsTunnelListener::new("ws://127.0.0.1:0".parse().unwrap());
++        listener.listen().await.unwrap();
++        let port = listener.local_url().port().unwrap();
++        let server = tokio::spawn(async move { listener.accept().await.unwrap() });
++        let url: url::Url = format!("ws://127.0.0.1:{port}/token").parse().unwrap();
++        upgrade_connected(dial(port).await, url, WsClientTls::Verified)
++            .await
++            .unwrap();
++        server.await.unwrap();
++    }
++
++    struct TestPki {
++        ca_der: rustls::pki_types::CertificateDer<'static>,
++        leaf_der: rustls::pki_types::CertificateDer<'static>,
++        leaf_key: rustls::pki_types::PrivateKeyDer<'static>,
++    }
++
++    /// A private CA plus a leaf certificate for `names` signed by it.
++    fn test_pki(names: &[&str]) -> TestPki {
++        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new());
++        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
++        ca_params
++            .distinguished_name
++            .push(rcgen::DnType::CommonName, "EasyTier test CA");
++        let ca = rcgen::Certificate::from_params(ca_params).unwrap();
++        let leaf = rcgen::Certificate::from_params(rcgen::CertificateParams::new(
++            names
++                .iter()
++                .map(|name| name.to_string())
++                .collect::<Vec<_>>(),
++        ))
++        .unwrap();
++        TestPki {
++            ca_der: ca.serialize_der().unwrap().into(),
++            leaf_der: leaf.serialize_der_with_signer(&ca).unwrap().into(),
++            leaf_key: rustls::pki_types::PrivatePkcs8KeyDer::from(leaf.serialize_private_key_der())
++                .into(),
++        }
++    }
++
++    /// wss server presenting `pki`'s leaf; accepts one connection.
++    async fn spawn_pki_wss_server(pki: &TestPki) -> (u16, tokio::task::JoinHandle<()>) {
++        init_crypto_provider();
++        let config = rustls::ServerConfig::builder()
++            .with_no_client_auth()
++            .with_single_cert(vec![pki.leaf_der.clone()], pki.leaf_key.clone_key())
++            .unwrap();
++        let acceptor = TlsAcceptor::from(Arc::new(config));
++        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
++        let port = listener.local_addr().unwrap().port();
++        let task = tokio::spawn(async move {
++            let (stream, _) = listener.accept().await.unwrap();
++            let Ok(stream) = acceptor.accept(stream).await else {
++                return;
++            };
++            if let Ok((_request, ws)) = ServerBuilder::new().accept(stream).await {
++                tokio::time::sleep(Duration::from_millis(200)).await;
++                drop(ws);
++            }
++        });
++        (port, task)
++    }
++
++    fn connector_trusting(pki: &TestPki) -> tokio_websockets::Connector {
++        init_crypto_provider();
++        let mut roots = rustls::RootCertStore::empty();
++        roots.add(pki.ca_der.clone()).unwrap();
++        let config = rustls::ClientConfig::builder()
++            .with_root_certificates(roots)
++            .with_no_client_auth();
++        tokio_websockets::Connector::Rustls(tokio_rustls::TlsConnector::from(Arc::new(config)))
++    }
++
++    #[tokio::test]
++    async fn verified_wss_accepts_trusted_chain_for_ip_literal() {
++        let pki = test_pki(&["127.0.0.1"]);
++        let (port, server) = spawn_pki_wss_server(&pki).await;
++        let url: url::Url = format!("wss://127.0.0.1:{port}/ws/token").parse().unwrap();
++        upgrade_connected_with(dial(port).await, url, Some(&connector_trusting(&pki)))
++            .await
++            .unwrap();
++        server.await.unwrap();
++    }
++
++    #[tokio::test]
++    async fn verified_wss_rejects_trusted_chain_for_wrong_host() {
++        // Trusted chain, but issued for another name than the one dialed.
++        let pki = test_pki(&["panel.example"]);
++        for host in ["127.0.0.1", "localhost"] {
++            let (port, server) = spawn_pki_wss_server(&pki).await;
++            let url: url::Url = format!("wss://{host}:{port}/ws/token").parse().unwrap();
++            let error =
++                upgrade_connected_with(dial(port).await, url, Some(&connector_trusting(&pki)))
++                    .await
++                    .err()
++                    .unwrap_or_else(|| panic!("{host}: wrong-host certificate was accepted"))
++                    .to_string();
++            assert!(
++                error.contains("TLS certificate verification failed"),
++                "{host}: {error}"
++            );
++            assert!(error.contains("not valid for name"), "{host}: {error}");
++            server.await.unwrap();
++        }
++    }
++
++    #[test]
++    fn verified_server_name_uses_ip_literals_without_localhost_fallback() {
++        let name = |url: &str| verified_server_name(&url.parse().unwrap()).unwrap();
++        assert_eq!(name("wss://panel.example/x"), "panel.example");
++        assert_eq!(name("wss://192.0.2.7:443/x"), "192.0.2.7");
++        assert_eq!(name("wss://[2001:db8::1]:443/x"), "2001:db8::1");
++        assert!(matches!(
++            rustls::pki_types::ServerName::try_from("2001:db8::1").unwrap(),
++            rustls::pki_types::ServerName::IpAddress(_)
++        ));
++    }
++
+     #[tokio::test]
+     async fn ws_forwarded() {
+         let mut listener = WsTunnelListener::new("ws://127.0.0.1:25559".parse().unwrap());
+diff --git a/easytier/src/web_client/mod.rs b/easytier/src/web_client/mod.rs
+index c8096815..d3cf6882 100644
+--- a/easytier/src/web_client/mod.rs
++++ b/easytier/src/web_client/mod.rs
+@@ -103,20 +103,52 @@ pub struct DefaultHooks;
+ impl WebClientHooks for DefaultHooks {}
+ 
+ struct ConfigServerConnector {
+-    url: Url,
++    endpoint: ConfigServerEndpoint,
+     connector: ManualTunnelConnector<NativeInstanceHost>,
+ }
+ 
++/// Config-server tunnel whose `info()` does not expose the token-bearing URL
++/// (`Debug for dyn Tunnel` prints it, and tracing routes to logcat on Android).
++struct RedactedTunnel {
++    inner: Box<dyn Tunnel>,
++    remote_addr: String,
++}
++
++impl Tunnel for RedactedTunnel {
++    fn split(&self) -> easytier_core::tunnel::SplitTunnel {
++        self.inner.split()
++    }
++
++    fn info(&self) -> Option<crate::proto::common::TunnelInfo> {
++        let mut info = self.inner.info()?;
++        if info.remote_addr.is_some() {
++            info.remote_addr = Some(crate::proto::common::Url {
++                url: self.remote_addr.clone(),
++            });
++        }
++        Some(info)
++    }
++}
++
+ #[async_trait]
+ impl TunnelDialer for ConfigServerConnector {
+     async fn connect(&self) -> anyhow::Result<Box<dyn Tunnel>> {
+-        self.connector
+-            .connect(self.url.clone(), IpVersion::Both)
++        // Errors from discovery, DNS or the websocket layer may embed the URL.
++        match self
++            .connector
++            .connect(self.endpoint.connect_url().clone(), IpVersion::Both)
+             .await
++        {
++            Ok(tunnel) => Ok(Box::new(RedactedTunnel {
++                inner: tunnel,
++                remote_addr: self.endpoint.redacted_url(),
++            })),
++            Err(error) => Err(anyhow::anyhow!(self.endpoint.redact(&format!("{error:#}")))),
++        }
+     }
+ 
+     fn remote_url(&self) -> Url {
+-        self.url.clone()
++        self.endpoint.connect_url().clone()
+     }
+ }
+ 
+@@ -147,12 +179,13 @@ pub async fn run_web_client(
+     let connector =
+         runtime_one_shot_manual_connector(global_ctx, &config, manager.process_runtime())?;
+ 
++    let token = endpoint.token().to_owned();
+     Ok(WebClient::new(
+         ConfigServerConnector {
+-            url: endpoint.connect_url().clone(),
++            endpoint,
+             connector,
+         },
+-        endpoint.token(),
++        token,
+         machine_id,
+         hostname,
+         secure_mode,
+@@ -197,6 +230,74 @@ mod tests {
+         assert!(sleep_finish.load(std::sync::atomic::Ordering::Relaxed));
+     }
+ 
++    fn config_server_connector(url: &str) -> super::ConfigServerConnector {
++        let manager = Arc::new(native_instance_manager());
++        let config = super::TomlConfigLoader::default();
++        let global_ctx = Arc::new(super::GlobalCtx::new(config.clone()));
++        super::ConfigServerConnector {
++            endpoint: super::parse_config_server_endpoint(url).unwrap(),
++            connector: super::runtime_one_shot_manual_connector(
++                global_ctx,
++                &config,
++                manager.process_runtime(),
++            )
++            .unwrap(),
++        }
++    }
++
++    #[cfg(feature = "websocket")]
++    async fn spawn_ws_listener(scheme: &str) -> (u16, tokio::task::JoinHandle<()>) {
++        use easytier_core::socket::SocketListener as _;
++
++        let mut listener = crate::tunnel::websocket::WsTunnelListener::new(
++            format!("{scheme}://127.0.0.1:0").parse().unwrap(),
++        );
++        listener.listen().await.unwrap();
++        let port = listener.local_url().port().unwrap();
++        let task = tokio::spawn(async move {
++            let mut accepted = Vec::new();
++            while let Ok(tunnel) = listener.accept().await {
++                accepted.push(tunnel);
++            }
++        });
++        (port, task)
++    }
++
++    /// The config-server dial (used for both the first and the secure-tunnel redial)
++    /// refuses a self-signed wss server, and the error does not contain the token.
++    #[cfg(feature = "websocket")]
++    #[tokio::test]
++    async fn config_server_connector_verifies_wss_and_redacts_the_token() {
++        use easytier_core::connectivity::protocol::raw::TunnelDialer as _;
++
++        let (port, server) = spawn_ws_listener("wss").await;
++        let connector = config_server_connector(&format!("wss://127.0.0.1:{port}/ws/sup3r-secret"));
++        for _ in 0..2 {
++            let error = connector.connect().await.err().unwrap().to_string();
++            assert!(
++                error.contains("TLS certificate verification failed"),
++                "{error}"
++            );
++            assert!(!error.contains("sup3r-secret"), "{error}");
++        }
++        server.abort();
++    }
++
++    /// The tunnel handed to the core does not expose the token-bearing URL.
++    #[cfg(feature = "websocket")]
++    #[tokio::test]
++    async fn config_server_tunnel_info_is_redacted() {
++        use easytier_core::connectivity::protocol::raw::TunnelDialer as _;
++
++        let (port, server) = spawn_ws_listener("ws").await;
++        let connector = config_server_connector(&format!("ws://127.0.0.1:{port}/ws/sup3r-secret"));
++        let tunnel = connector.connect().await.unwrap();
++        let debug = format!("{tunnel:?}");
++        assert!(!debug.contains("sup3r-secret"), "{debug}");
++        assert!(debug.contains("<redacted>"), "{debug}");
++        server.abort();
++    }
++
+     #[tokio::test]
+     async fn test_run_web_client_with_unreachable_config_server() {
+         let manager = Arc::new(native_instance_manager());

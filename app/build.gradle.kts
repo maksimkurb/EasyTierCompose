@@ -53,7 +53,8 @@ val hasSigningCredentials: Provider<Boolean> = releaseStoreFile
 //   ./gradlew :app:buildRustJniLibs                  build only the native libs
 //   -PrustAbis=arm64-v8a,x86_64                      limit ABIs (default: all three)
 //   -PskipRustBuild -PrustJniLibsDir=/path/to/dir    use a prebuilt <dir>/<abi>/*.so
-//   -PrustPatches=a.patch,b.patch                    apply patches/<name> to the core (opt-in)
+//   -PrustPatches=a.patch,b.patch                    also apply optional patches/<name> to the core
+// The patches listed in patches/required.txt are always applied first (see patches/README.md).
 // ---------------------------------------------------------------------------
 val skipRustBuild: Boolean = providers.gradleProperty("skipRustBuild")
     .map { it != "false" }.orElse(false).get()
@@ -64,6 +65,12 @@ val rustAbis: List<String> = providers.gradleProperty("rustAbis")
 val rustPatches: List<String> = providers.gradleProperty("rustPatches")
     .map { v -> v.split(',').map { it.trim() }.filter { it.isNotEmpty() } }
     .orElse(emptyList()).get()
+// One patch file name per line; '#' starts a comment. Missing file = build error, so a
+// shipped APK can never silently lack the security patches.
+val requiredRustPatchesFile = rootProject.layout.projectDirectory.file("patches/required.txt")
+val requiredRustPatches: List<String> = providers.fileContents(requiredRustPatchesFile).asText
+    .map { text -> text.lines().map { it.substringBefore('#').trim() }.filter { it.isNotEmpty() } }
+    .orNull ?: throw GradleException("Missing ${requiredRustPatchesFile.asFile}: list of required EasyTier-Core patches")
 
 val rustCoreDir = rootProject.layout.projectDirectory.dir("EasyTier-Core")
 val rustCoreCommit: Provider<String> = providers.exec {
@@ -85,7 +92,7 @@ val buildRustJniLibs = tasks.register<BuildRustJniLibsTask>("buildRustJniLibs") 
     coreCommit.set(rustCoreCommit)
     abis.set(rustAbis)
     ndkDir.set(androidComponents.sdkComponents.ndkDirectory.map { it.asFile.absolutePath })
-    patchNames.set(rustPatches)
+    patchNames.set((requiredRustPatches + rustPatches).distinct())
     patchFiles.from(fileTree(rootProject.layout.projectDirectory.dir("patches")) { include("*.patch") })
     cargoTargetDir.set(rootProject.layout.buildDirectory.dir("rust-target"))
     outputDir.set(layout.buildDirectory.dir("generated/rustJniLibs"))

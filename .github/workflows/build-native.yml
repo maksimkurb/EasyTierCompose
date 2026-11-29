@@ -41,7 +41,7 @@ jobs:
       - name: Compute cache key
         id: meta
         env:
-          HASH_BUILD_SCRIPT: ${{ hashFiles('buildSrc/build.gradle.kts', 'buildSrc/src/**', 'patches/*.patch') }}
+          HASH_BUILD_SCRIPT: ${{ hashFiles('buildSrc/build.gradle.kts', 'buildSrc/src/**', 'patches/*.patch', 'patches/required.txt') }}
           HASH_CARGO_LOCK: ${{ hashFiles('EasyTier-Core/Cargo.lock') }}
         run: |
           core_commit="$(git rev-parse HEAD:EasyTier-Core)"
@@ -137,6 +137,11 @@ jobs:
           done
           cat native/BUILD-INFO.txt
           ( cd native && sha256sum jniLibs/*/libeasytier_android_jni.so )
+          # The security patches (patches/required.txt) must be in every shipped library.
+          applied="$(sed -n 's/^patches=//p' native/BUILD-INFO.txt | tr ',' '\n')"
+          for p in $(sed -e 's/#.*//' patches/required.txt); do
+            printf '%s\n' "$applied" | grep -qxF "$p" || { echo "required patch $p missing from BUILD-INFO" >&2; exit 1; }
+          done
 
       - name: Upload native libraries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

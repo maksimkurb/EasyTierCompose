@@ -146,7 +146,7 @@ git submodule update --init --recursive
 |---|---|
 | `-PrustAbis=arm64-v8a,x86_64` | собрать только часть ABI (быстрее при локальной разработке; по умолчанию все три) |
 | `-PskipRustBuild -PrustJniLibsDir=<dir>` | пропустить Cargo и упаковать уже собранные `<dir>/<abi>/libeasytier_android_jni.so` (используется в CI) |
-| `-PrustPatches=<файл>[,<файл>]` | применить при сборке необязательные патчи из [`patches/`](patches/README.md) к ядру |
+| `-PrustPatches=<файл>[,<файл>]` | дополнительно применить при сборке необязательные патчи из [`patches/`](patches/README.md) к ядру (обязательные из `patches/required.txt`, например проверка TLS-сертификата сервера конфигурации, применяются всегда) |
 
 `./gradlew :app:buildRustJniLibs` собирает только нативные библиотеки.
 
@@ -203,7 +203,7 @@ app/src/main/java/cc/ptoe/easytier/compose/
 └── ui/                          # Compose UI, ViewModel, тема
 buildSrc/                        # задача Gradle, собирающая ядро на Rust (cargo-ndk)
 EasyTier-Core/                   # git submodule: https://github.com/EasyTier/EasyTier
-patches/                         # необязательные патчи ядра, применяемые при сборке
+patches/                         # патчи ядра, применяемые при сборке (required.txt: всегда; остальные: по запросу)
 ```
 
 Соглашения разработки и архитектура для контрибьюторов и ИИ-агентов: [AGENTS.md](AGENTS.md).

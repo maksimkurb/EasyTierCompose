@@ -1,0 +1,5 @@
+# EasyTier-Core patches applied by EVERY build of the native library (Gradle task
+# :app:buildRustJniLibs; CI, release and F-Droid builds use that task too).
+# One file name from this directory per line, applied in this order and before any
+# optional -PrustPatches. See README.md. Removing a line ships an insecure client.
+0002-config-server-verified-tls.patch
