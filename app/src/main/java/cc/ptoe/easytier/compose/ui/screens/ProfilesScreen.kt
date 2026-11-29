@@ -64,6 +64,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import cc.ptoe.easytier.compose.R
 import cc.ptoe.easytier.compose.core.ProfileLinkResult
 import cc.ptoe.easytier.compose.core.ProfileLinkSource
@@ -71,6 +73,7 @@ import cc.ptoe.easytier.compose.core.TomlConfigBuilder
 import cc.ptoe.easytier.compose.core.TomlImportResult
 import cc.ptoe.easytier.compose.core.TomlProfileImporter
 import cc.ptoe.easytier.compose.core.configServerHost
+import cc.ptoe.easytier.compose.core.configServerTransportUnverified
 import cc.ptoe.easytier.compose.core.configServerUrlMessage
 import cc.ptoe.easytier.compose.core.configServerUrlProblem
 import cc.ptoe.easytier.compose.core.readLimitedConfigText
@@ -79,6 +82,7 @@ import cc.ptoe.easytier.compose.data.EasyTierProfile
 import cc.ptoe.easytier.compose.data.RuntimeState
 import cc.ptoe.easytier.compose.data.isWebManaged
 import cc.ptoe.easytier.compose.ui.EasyTierUiState
+import cc.ptoe.easytier.compose.ui.components.ConfigServerTransportWarning
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -481,7 +485,10 @@ private fun ConfigServerDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.profiles_add_config_server)) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
                 Text(
                     stringResource(R.string.profiles_config_server_hint),
                     style = MaterialTheme.typography.bodySmall,
@@ -498,6 +505,9 @@ private fun ConfigServerDialog(
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done),
                     keyboardActions = KeyboardActions(onDone = { onConfirm() }),
                 )
+                if (configServerTransportUnverified(url)) {
+                    ConfigServerTransportWarning()
+                }
             }
         },
         confirmButton = {

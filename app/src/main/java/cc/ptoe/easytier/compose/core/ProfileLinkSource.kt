@@ -31,6 +31,11 @@ internal sealed interface ProfileLinkResult {
  * Web console *config-server* URLs (`udp://host:22020/<user>`) are rejected
  * with a dedicated message: they are a runtime management channel, not a
  * downloadable configuration.
+ *
+ * Limitation: the core also accepts `https://host/<token>` as a config-server
+ * endpoint, and that has the same shape as an ordinary TOML link. Nothing in the
+ * URL tells them apart reliably, so every other HTTPS URL is fetched, and such an
+ * endpoint pasted here sends its token to that host over HTTPS.
  */
 internal object ProfileLinkSource {
     private val HTTP_SCHEMES = setOf("http", "https")

@@ -85,6 +85,19 @@ class ProfileLinkSourceTest {
     }
 
     @Test
+    fun `wss config server urls are never fetched`() {
+        listOf("wss://vpn.example.com/secret-token", " WSS://vpn.example.com/secret-token ").forEach { value ->
+            val result = ProfileLinkSource.load(value) { _: URI ->
+                error("must not fetch $value")
+            }
+            assertEquals(
+                R.string.profiles_import_web_console_url,
+                (result as ProfileLinkResult.Failure).messageRes,
+            )
+        }
+    }
+
+    @Test
     fun `non http schemes and malformed urls are rejected`() {
         listOf("ftp://example.com/config.toml", "not a url", "").forEach { value ->
             val result = ProfileLinkSource.load(value) { _: URI ->
