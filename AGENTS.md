@@ -309,6 +309,19 @@ When adding a language update `locales_config.xml` and `androidResources.localeF
     `VpnService` 前台服务（`foregroundServiceType="specialUse"`），通过 `Builder()` 建立 tun，调用
     `EasyTierJni.setTunFd`。
 
+  * [VpnSessionLedger.kt](app/src/main/java/cc/ptoe/easytier/compose/transport/vpn/VpnSessionLedger.kt) —
+    VPN stop/revoke protocol (English). Each transport session (`start`/`startManaged`/`adopt`) gets an increasing id
+    carried by every START intent. `stop()` marks all issued sessions stopped, sends `ACTION_STOP` with
+    `startService` (ordered after a pending START; in-process fallback via the main thread if refused) and waits up
+    to 3 s for the service to close the fd. `stopService()` alone never worked: an established VpnService stays bound
+    by the system and the core does not own the fd (`close_fd_on_drop(false)`). A START of a stopped session still
+    calls `startForeground` then exits; `stopSelf(startId)` never kills a newer session. `onRevoke` and service-side
+    failures (establish / `setTunFd`) reach the app as `VpnTunTransport.events` (`VpnTransportEvent.Revoked` /
+    `Failed`); the coordinator stops the session (Revoked → STOPPED, Failed → ERROR).
+    Routes come from `selectVpnRoutes` (core/NetworkInfo.kt): own subnet + manual routes when enabled
+    (`EasyTierProfile.manualRoutesEnabled`: explicit `enableManualRoutes`, e.g. `routes = []` from a TOML/config server,
+    or any listed route), otherwise peer `proxy_cidrs`; plus `100.100.100.101/32` when Magic DNS is on.
+
 * `transport/root/`：
 
   * [RootTunTransport.kt](app/src/main/java/cc/ptoe/easytier/compose/transport/root/RootTunTransport.kt) —

@@ -35,7 +35,9 @@ object TomlConfigBuilder {
             appendTomlArray("listeners", p.listeners)
             appendTomlArray("mapped_listeners", p.mappedListeners)
             appendTomlArray("exit_nodes", p.exitNodes)
-            appendTomlArray("routes", p.manualRoutes)
+            // `routes` present (even empty) = manual routes on: the core then
+            // ignores peer proxy_cidrs. An empty list must survive a replay.
+            if (p.manualRoutesEnabled) appendTomlArrayAlways("routes", p.manualRoutes)
             appendTomlArray("stun_servers", p.stunServers)
             appendTomlArray("tcp_stun_servers", p.tcpStunServers)
             appendTomlArray("stun_servers_v6", p.stunServersV6)
@@ -279,6 +281,11 @@ object TomlConfigBuilder {
     private fun StringBuilder.appendTomlArray(key: String, values: List<String>) {
         val trimmed = values.map(String::trim).filter(String::isNotEmpty)
         if (trimmed.isNotEmpty()) append("$key = [${trimmed.joinToString { "\"${it.tomlEscape()}\"" }}]\n")
+    }
+
+    private fun StringBuilder.appendTomlArrayAlways(key: String, values: List<String>) {
+        val trimmed = values.map(String::trim).filter(String::isNotEmpty)
+        append("$key = [${trimmed.joinToString { "\"${it.tomlEscape()}\"" }}]\n")
     }
 
     private fun StringBuilder.appendTomlString(key: String, value: String) {
