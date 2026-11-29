@@ -1,15 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
    Backup rules for API 31+; keep in sync with backup_rules.xml (API 23-30).
-   See backup_rules.xml for why the profiles DataStore is excluded.
+   See backup_rules.xml for why both DataStores are excluded.
 -->
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="file" path="datastore/easytier_profiles.preferences_pb" />
         <exclude domain="file" path="datastore/easytier_profiles.preferences_pb.tmp" />
+        <exclude domain="file" path="datastore/easytier_global_settings.preferences_pb" />
+        <exclude domain="file" path="datastore/easytier_global_settings.preferences_pb.tmp" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="file" path="datastore/easytier_profiles.preferences_pb" />
         <exclude domain="file" path="datastore/easytier_profiles.preferences_pb.tmp" />
+        <exclude domain="file" path="datastore/easytier_global_settings.preferences_pb" />
+        <exclude domain="file" path="datastore/easytier_global_settings.preferences_pb.tmp" />
     </device-transfer>
 </data-extraction-rules>

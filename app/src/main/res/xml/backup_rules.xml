@@ -6,10 +6,14 @@
    The profiles DataStore holds config-server URLs with their token, network
    secrets, the cached server configuration and the config-server machine id,
    so it must never leave the device. Restoring it elsewhere would also clone
-   the machine id. The .tmp file is DataStore's scratch copy during a write.
-   Everything else (e.g. global settings) is still backed up.
+   the machine id. The global settings DataStore can hold the same kind of
+   secrets as overrides (network secret, secure-mode private key, peers,
+   WireGuard portal), so it is excluded too. The .tmp files are DataStore's
+   scratch copies during a write.
 -->
 <full-backup-content>
     <exclude domain="file" path="datastore/easytier_profiles.preferences_pb" />
     <exclude domain="file" path="datastore/easytier_profiles.preferences_pb.tmp" />
+    <exclude domain="file" path="datastore/easytier_global_settings.preferences_pb" />
+    <exclude domain="file" path="datastore/easytier_global_settings.preferences_pb.tmp" />
 </full-backup-content>
