@@ -22,18 +22,32 @@ package cc.ptoe.easytier.compose.core
  * Signals 2/3 are always debounced: a single missed poll is normal, so they
  * must be observed on [missingThreshold] consecutive polls before tripping.
  * Any healthy observation resets the counters.
+ *
+ * A config server replaces an instance by deleting it and running the new
+ * configuration under the same id and name, without a delete event. The new
+ * instance then shows up as present-but-not-running, which would read as
+ * death. [startGrace] covers that: until the given time no observation trips
+ * the detector, and liveness has to be observed afresh afterwards.
  */
 internal class CoreExitDetector(private val missingThreshold: Int = DEFAULT_MISSING_THRESHOLD) {
 
     private var seenAlive = false
     private var missingStreak = 0
+    private var graceUntilMillis = Long.MIN_VALUE
 
     /**
      * Feeds one poll observation. Returns true exactly once when the core is
      * declared dead; subsequent calls keep evaluating fresh observations
-     * (the poll loop exits right after a true verdict).
+     * (the poll loop exits right after a true verdict). [nowMillis] only
+     * matters after [startGrace].
      */
-    fun onPoll(info: NetworkInfo?): Boolean {
+    fun onPoll(info: NetworkInfo?, nowMillis: Long = 0L): Boolean {
+        if (nowMillis < graceUntilMillis) {
+            // Replacement window: the old instance may still report running and the
+            // new one not-running; neither counts.
+            missingStreak = 0
+            return false
+        }
         if (info?.running == true) {
             seenAlive = true
             missingStreak = 0
@@ -56,6 +70,13 @@ internal class CoreExitDetector(private val missingThreshold: Int = DEFAULT_MISS
     fun reset() {
         seenAlive = false
         missingStreak = 0
+        graceUntilMillis = Long.MIN_VALUE
+    }
+
+    /** Resets the detector and ignores every observation before [untilMillis]. */
+    fun startGrace(untilMillis: Long) {
+        reset()
+        graceUntilMillis = untilMillis
     }
 
     companion object {

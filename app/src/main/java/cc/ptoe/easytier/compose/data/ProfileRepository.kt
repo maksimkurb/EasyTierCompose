@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import cc.ptoe.easytier.compose.core.preserveNewerWebCache
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.builtins.ListSerializer
@@ -45,11 +46,17 @@ class ProfileRepository(private val context: Context) {
         tunMode = TunMode.VPN_SERVICE,
     )
 
+    /**
+     * Stores [profile]. A config-server cache that is newer than the one
+     * [profile] carries (written by a session or sync after an editor draft was
+     * opened) is kept when the server URL is unchanged; see [preserveNewerWebCache].
+     */
     suspend fun save(profile: EasyTierProfile) {
         context.easyTierProfilesDataStore.edit { preferences ->
             val existing = decodeProfiles(preferences[profilesKey])
             val index = existing.indexOfFirst { it.id == profile.id }
-            val updated = if (index < 0) existing + profile else existing.toMutableList().also { it[index] = profile }
+            val stored = preserveNewerWebCache(profile, existing.getOrNull(index))
+            val updated = if (index < 0) existing + stored else existing.toMutableList().also { it[index] = stored }
             preferences[profilesKey] = json.encodeToString(ListSerializer(EasyTierProfile.serializer()), updated)
         }
     }

@@ -20,6 +20,12 @@ internal interface WebConfigServerBridge {
 
     fun isConnected(): Boolean
 
+    /**
+     * `configServerClientStatus()` JSON, or null when no client runs or the native
+     * library predates patches/0003. Parse with [parseConfigServerClientStatus].
+     */
+    fun status(): String?
+
     /** Effective TOML of a running instance, via api.config.ConfigRpcService. */
     fun configToml(instanceName: String): String?
 
@@ -50,6 +56,8 @@ internal object JniWebConfigServerBridge : WebConfigServerBridge {
     override fun stop(): Int = EasyTierJni.stopConfigServerClient()
 
     override fun isConnected(): Boolean = EasyTierJni.isConfigServerClientConnected()
+
+    override fun status(): String? = EasyTierJni.configServerClientStatus()
 
     override fun configToml(instanceName: String): String? {
         val response = EasyTierJni.callJsonRpc(

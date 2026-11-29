@@ -30,12 +30,60 @@ enum class WebConfigOrigin {
     CACHED,
 }
 
-/** Connection state of the core's config-server client. */
+/**
+ * Connection state of the core's config-server client, as classified from
+ * `configServerClientStatus()` (see core/WebSessionPolicy.kt).
+ */
 @Serializable
 enum class WebServerState {
+    /** Dialing; no transport yet and no error so far. */
     CONNECTING,
+
+    /** Transport is up but the server has not accepted a heartbeat yet (or an old native library cannot tell). */
     CONNECTED,
+
+    /** The server accepts this device's heartbeats. */
+    REGISTERED,
+
+    /** The last attempt failed (DNS, TCP, closed link, ...); the core keeps retrying. */
     DISCONNECTED,
+
+    /** The server certificate (or an https:// discovery result) was refused. */
+    TLS_REJECTED,
+
+    /** The server rejected the token or the invite. */
+    TOKEN_REJECTED,
+
+    /** The server has blocked this device. */
+    DEVICE_BLOCKED,
+
+    /** Any other refusal reported by the server. */
+    REJECTED,
+
+    /** The native client could not be started at all (no retries). */
+    CLIENT_FAILED,
+}
+
+/**
+ * Step of a connection attempt, shown under the status card while connecting.
+ * Published immediately when Connect is pressed and updated as the attempt progresses.
+ */
+enum class ConnectionStage {
+    PREPARING,
+    REFRESHING_FROM_LINK,
+    REQUESTING_VPN_PERMISSION,
+    STARTING_NETWORK,
+    CONNECTING_TO_SERVER,
+    WAITING_FOR_CONFIG,
+    WAITING_FOR_APPROVAL,
+    APPLYING_CONFIG,
+    STARTING_CACHED,
+    CREATING_VPN,
+    NETWORK_RESTARTING,
+    REMOVED_BY_SERVER,
+
+    /** Running (not connecting) on the cached configuration of a config-server profile. */
+    USING_CACHED,
 }
 
 @Serializable
@@ -332,7 +380,7 @@ data class EasyTierProfile(
      * EasyTier config server ([ProfileKind.WEB_MANAGED]).
      */
     val kind: ProfileKind = ProfileKind.STATIC,
-    /** Config-server endpoint, e.g. `udp://host:22020/user` (web-managed only). */
+    /** Config-server endpoint, e.g. `wss://host/<token>` (web-managed only). */
     val configServerUrl: String? = null,
     /**
      * Raw TOML most recently delivered by the config server. Replayed as an
@@ -560,6 +608,10 @@ data class WebSessionStatus(
     val lastSyncedAt: Long?,
     /** Networks the server delivers beyond the one this device tunnels. */
     val extraNetworks: Int = 0,
+    /** Last client error as reported by the core (token already removed), for display. */
+    val serverMessage: String? = null,
+    /** The server deleted the tunneled network; the TUN is down until it delivers a new one. */
+    val primaryRemoved: Boolean = false,
 )
 
 data class RuntimeStatus(
@@ -575,6 +627,8 @@ data class RuntimeStatus(
     val wireguardPortal: WireGuardPortalInfo? = null,
     /** Set only for web-managed sessions. */
     val web: WebSessionStatus? = null,
+    /** What a STARTING session is doing right now (also [ConnectionStage.USING_CACHED] while RUNNING). */
+    val stage: ConnectionStage? = null,
 ) {
     companion object {
         val Stopped = RuntimeStatus(RuntimeState.STOPPED, null, null, null, null, null)

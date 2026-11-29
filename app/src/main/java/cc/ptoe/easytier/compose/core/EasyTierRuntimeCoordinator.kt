@@ -1,10 +1,12 @@
 package cc.ptoe.easytier.compose.core
-import androidx.annotation.StringRes
 
 import android.content.Context
+import android.net.VpnService
 import android.util.Log
-import cc.ptoe.easytier.compose.data.EasyTierProfile
+import androidx.annotation.StringRes
 import cc.ptoe.easytier.compose.R
+import cc.ptoe.easytier.compose.data.ConnectionStage
+import cc.ptoe.easytier.compose.data.EasyTierProfile
 import cc.ptoe.easytier.compose.data.GlobalSettings
 import cc.ptoe.easytier.compose.data.ProfileRepository
 import cc.ptoe.easytier.compose.data.RuntimeState
@@ -19,34 +21,34 @@ import cc.ptoe.easytier.compose.transport.root.RootTunTransport
 import cc.ptoe.easytier.compose.transport.vpn.VpnPermissionRequester
 import cc.ptoe.easytier.compose.transport.vpn.VpnTransportEvent
 import cc.ptoe.easytier.compose.transport.vpn.VpnTunTransport
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
-/** Matches the TOML builder's default MTU, used until a delivered config arrives. */
-private const val DEFAULT_MTU = 1380
-
 class EasyTierRuntimeCoordinator private constructor(
     private val context: Context,
     permissionRequester: VpnPermissionRequester,
 ) {
+    // Every start/stop/attach/sync body runs here (IO), never on the caller's
+    // dispatcher: they make blocking JNI calls. Only the VPN consent dialog is
+    // launched on Main (inside VpnTunTransport).
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutex = Mutex()
     private val vpn = VpnTunTransport(context, permissionRequester)
@@ -59,7 +61,17 @@ class EasyTierRuntimeCoordinator private constructor(
     private var activeProfile: EasyTierProfile? = null
     private var pollJob: Job? = null
     private val webBridge: WebConfigServerBridge = JniWebConfigServerBridge
-    private var webSession: WebSession? = null
+
+    /** Driver of the running config-server session; see [WebManagedSession]. */
+    @Volatile private var webSession: WebManagedSession? = null
+    private var webJob: Job? = null
+
+    /** Web status shown for an instance adopted by [attachRunningInstance] (no client runs). */
+    private var adoptedWeb: WebSessionStatus? = null
+
+    /** The pending start (refresh + start). [stop] cancels it instead of waiting for it. */
+    private val startLock = Any()
+    private var startJob: Deferred<RuntimeStatus>? = null
 
     init {
         // System revoke / service-side TUN failure of the running VPN session.
@@ -89,13 +101,6 @@ class EasyTierRuntimeCoordinator private constructor(
         /** Upper bound for a whole pre-connect refresh, including validation. */
         private const val AUTO_REFRESH_BUDGET_MILLIS = 12_000L
 
-        /**
-         * How long Connect waits for the config server to deliver a configuration
-         * before falling back to the cached one. The core keeps connecting in the
-         * background afterwards; a configuration that arrives later is applied.
-         */
-        private const val WEB_FIRST_CONFIG_TIMEOUT_MILLIS = 12_000L
-
         // Process-wide singleton: BootCompletedReceiver and MainActivity must share one
         // coordinator. Two instances would each run their own poll loops and transports
         // against the same global native instance / root daemon, so a stop() from the
@@ -120,14 +125,51 @@ class EasyTierRuntimeCoordinator private constructor(
      * Starts [profile], which is also the single start path used by the
      * ViewModel's Connect action and by [cc.ptoe.easytier.compose.boot.BootCompletedReceiver].
      *
+     * A STARTING status with its first [ConnectionStage] is published before this
+     * suspends, so the UI reacts at once. The work runs as a job in the
+     * coordinator's scope (IO); [stop] cancels it instead of waiting for it.
+     * Cancelling the caller only stops waiting, not the start.
+     *
      * A profile imported from a URL is first re-read when its stored copy is
-     * stale ([shouldAutoRefresh]); that happens outside the mutex so a dead or
-     * slow source cannot delay stop()/disconnect(). Any refresh failure is
-     * silent and the stored configuration is started as-is.
+     * stale ([shouldAutoRefresh]); any refresh failure is silent and the stored
+     * configuration is started as-is.
      */
     suspend fun start(profile: EasyTierProfile, globalSettings: GlobalSettings = GlobalSettings()): RuntimeStatus {
-        val refreshed = autoRefreshBeforeStart(profile, globalSettings)
-        return mutex.withLock { startLocked(refreshed, globalSettings) }
+        val job = launchStart(profile, globalSettings)
+        job.join()
+        return if (job.isCancelled) mutableStatus.value else job.await()
+    }
+
+    /**
+     * Same as [start] without waiting. Used by BootCompletedReceiver, whose 8 s
+     * budget only abandons *waiting* for the result, never the start itself.
+     */
+    fun startDetached(profile: EasyTierProfile, globalSettings: GlobalSettings = GlobalSettings()): Job =
+        launchStart(profile, globalSettings)
+
+    private fun launchStart(profile: EasyTierProfile, globalSettings: GlobalSettings): Deferred<RuntimeStatus> {
+        val refreshing = shouldAutoRefresh(profile, System.currentTimeMillis())
+        // Immediate feedback, before any I/O or lock.
+        publish(
+            RuntimeStatus(
+                RuntimeState.STARTING, profile.id, profile.tunMode, null, null, null,
+                stage = if (refreshing) ConnectionStage.REFRESHING_FROM_LINK else ConnectionStage.PREPARING,
+            ),
+        )
+        synchronized(startLock) {
+            val previous = startJob
+            val job = scope.async(start = CoroutineStart.LAZY) {
+                previous?.cancelAndJoin()
+                val refreshed = autoRefreshBeforeStart(profile, globalSettings)
+                mutex.withLock { startLocked(refreshed, globalSettings) }
+            }
+            job.invokeOnCompletion {
+                synchronized(startLock) { if (startJob === job) startJob = null }
+            }
+            startJob = job
+            job.start()
+            return job
+        }
     }
 
     private suspend fun startLocked(profile: EasyTierProfile, globalSettings: GlobalSettings): RuntimeStatus {
@@ -140,9 +182,9 @@ class EasyTierRuntimeCoordinator private constructor(
         val errors = ProfileValidator().validate(effectiveProfile, globalSettings)
         if (errors.isNotEmpty()) return failure(effectiveProfile, errors.values.first().resolve(context))
         val toml = TomlConfigBuilder.build(effectiveProfile, globalSettings)
-        stopLocked()
+        stopLocked(final = false)
         activeProfile = effectiveProfile
-        publish(RuntimeStatus(RuntimeState.STARTING, effectiveProfile.id, effectiveProfile.tunMode, null, null, null))
+        publish(starting(effectiveProfile, ConnectionStage.STARTING_NETWORK))
         return when (effectiveProfile.tunMode) {
             // No TUN mode: run the EasyTier core with no TUN device at all, in
             // the app process. VpnService and RootTun are both skipped.
@@ -152,66 +194,21 @@ class EasyTierRuntimeCoordinator private constructor(
         }
     }
 
+    private fun starting(profile: EasyTierProfile, stage: ConnectionStage) =
+        RuntimeStatus(RuntimeState.STARTING, profile.id, profile.tunMode, null, null, null, stage = stage)
+
+    /** Publishes the "waiting for VPN permission" stage when the consent dialog is about to show. */
+    private fun publishPermissionStageIfNeeded(profile: EasyTierProfile) {
+        if (VpnService.prepare(context) != null) publish(starting(profile, ConnectionStage.REQUESTING_VPN_PERMISSION))
+    }
+
     // --- Config-server (web-managed) sessions ------------------------------
     //
     // The core's config-server client owns connecting, reconnecting (1 s retry),
     // the heartbeat and applying the server's configs: it starts and stops the
-    // network instances itself. The app only (1) waits a bounded time for the
-    // first applied instance, (2) reads its effective TOML through
-    // api.config.ConfigRpcService to keep an offline cache, (3) attaches the TUN
-    // to that instance through the regular VpnService transport, and (4) falls
-    // back to the cached TOML as a normal local instance when the server is
-    // unreachable. The client keeps retrying while the session runs; a
-    // configuration that arrives later promotes the cached instance to live.
-
-    /** Per-connection state of a web-managed session. */
-    private class WebSession(
-        val profileId: String,
-        /** One-shot sync sessions must not write the cache themselves. */
-        val persistCache: Boolean = true,
-    ) {
-        /** JSON events as delivered by the core callback thread. */
-        val rawEvents = Channel<String>(Channel.UNLIMITED)
-
-        /** Completed once the first configuration was captured and cached. */
-        val firstApplied = CompletableDeferred<Unit>()
-
-        @Volatile var active = true
-        @Volatile var clientStarted = false
-        @Volatile var clientFailed = false
-        @Volatile var primaryInstance: String? = null
-        @Volatile var appliedToml: String? = null
-        @Volatile var appliedAt: Long? = null
-        @Volatile var lastSyncedAt: Long? = null
-        @Volatile var usingCache = false
-
-        /** A cached fallback instance must be removed once the live TUN is up. */
-        @Volatile var needsLocalRemoval = false
-        @Volatile var primaryRemoved = false
-        @Volatile var extraNetworks = 0
-        @Volatile var configVersion = 0
-        @Volatile var primaryDns = false
-        @Volatile var primaryMtu = DEFAULT_MTU
-        @Volatile var primaryManualRoutes: List<String>? = null
-        var eventsJob: Job? = null
-        val extraNames = mutableSetOf<String>()
-
-        fun toStatus(connected: Boolean): WebSessionStatus = WebSessionStatus(
-            serverState = when {
-                connected -> WebServerState.CONNECTED
-                clientFailed -> WebServerState.DISCONNECTED
-                clientStarted -> WebServerState.DISCONNECTED
-                else -> WebServerState.CONNECTING
-            },
-            origin = when {
-                usingCache -> WebConfigOrigin.CACHED
-                appliedToml != null -> WebConfigOrigin.LIVE
-                else -> null
-            },
-            lastSyncedAt = lastSyncedAt,
-            extraNetworks = extraNetworks,
-        )
-    }
+    // network instances itself. Everything the app decides around it (wait
+    // policy, offline cache, TUN attach, replacement and removal handling) lives
+    // in WebManagedSession, which runs as webJob until Disconnect.
 
     private suspend fun startWebManagedLocked(profile: EasyTierProfile, globalSettings: GlobalSettings): RuntimeStatus {
         val effective = globalSettings.mergeInto(profile.withDeviceHostnameIfBlank(context))
@@ -223,297 +220,128 @@ class EasyTierRuntimeCoordinator private constructor(
         if (effective.tunMode == TunMode.ROOT_TUN) {
             return failure(effective, context.getString(R.string.error_web_managed_root_unsupported))
         }
-        stopLocked()
+        stopLocked(final = false)
+        publish(starting(effective, ConnectionStage.PREPARING))
         if (effective.tunMode == TunMode.VPN_SERVICE) {
-            vpn.preparePermission(effective)?.let { return it }
+            // Consent first: the instance name is unknown until the server delivers one.
+            publishPermissionStageIfNeeded(effective)
+            vpn.preparePermission(effective)?.let { denied ->
+                return failure(effective, denied.error ?: context.getString(R.string.error_vpn_permission_denied))
+            }
         }
         activeProfile = effective
-        val session = WebSession(effective.id).also {
-            it.lastSyncedAt = effective.cachedAt
-            webSession = it
+        val ports = SessionPorts(effective, globalSettings)
+        val session = WebManagedSession(effective, ports)
+        ports.owner = session
+        webSession = session
+        webJob = scope.launch {
+            val end = session.run()
+            // Tear down outside this job: stopLocked() joins it.
+            scope.launch { onWebSessionEnded(session, effective, end) }
         }
-        publish(RuntimeStatus(RuntimeState.STARTING, effective.id, effective.tunMode, null, null, null))
-        startWebEvents(session)
-        val clientReady = startWebClient(session, effective)
-        if (!clientReady) {
-            session.clientFailed = true
-            // A client that cannot start can never retry, so without a cache the
-            // session cannot recover.
-            if (effective.cachedToml.isNullOrBlank()) {
-                stopWebSessionLocked(session)
-                return failure(effective, context.getString(R.string.error_web_start_failed))
-            }
-        }
-        publish(mutableStatus.value)
+        return mutableStatus.value
+    }
 
-        val received = clientReady &&
-            withTimeoutOrNull(WEB_FIRST_CONFIG_TIMEOUT_MILLIS) { session.firstApplied.await() } != null
-        val appliedToml = if (received) session.appliedToml else null
-        val instanceName = if (received) session.primaryInstance else null
-        when (val source = webStartSource(effective, appliedToml, instanceName)) {
-            is WebStartSource.Live -> {
-                session.usingCache = false
-                session.lastSyncedAt = session.appliedAt ?: session.lastSyncedAt
-                if (effective.tunMode == TunMode.VPN_SERVICE) {
-                    vpn.startManaged(
-                        profile = effective,
-                        instanceName = source.instanceName,
-                        enableMagicDns = session.primaryDns,
-                        mtu = session.primaryMtu,
-                        manualRoutes = session.primaryManualRoutes,
-                    )
-                } else {
-                    // No TUN to attach: the core-managed instance is the session.
-                    publish(RuntimeStatus(RuntimeState.RUNNING, effective.id, effective.tunMode, null, null, null))
+    /** A session that ended by itself (no cache and no client, cached instance died): stop and report. */
+    private suspend fun onWebSessionEnded(session: WebManagedSession, profile: EasyTierProfile, end: WebSessionEnd) =
+        mutex.withLock {
+            if (webSession !== session) return@withLock
+            stopLocked(final = false)
+            failure(profile, end.message ?: context.getString(end.messageRes ?: R.string.error_core_stopped))
+        }
+
+    /** The coordinator side of [WebSessionPorts]: JNI, the VPN transport and the profile cache. */
+    private inner class SessionPorts(
+        private val profile: EasyTierProfile,
+        private val globalSettings: GlobalSettings,
+    ) : WebSessionPorts {
+        @Volatile var owner: WebManagedSession? = null
+
+        override val bridge: WebConfigServerBridge get() = webBridge
+
+        override fun now(): Long = System.currentTimeMillis()
+
+        override suspend fun machineId(): String = profileRepository.machineId()
+
+        override fun networkInfo(instanceName: String): NetworkInfo? =
+            EasyTierJni.collectNetworkInfos(1)?.networkInfo(instanceName)
+
+        override suspend fun persistCache(toml: String, syncedAt: Long) = persistWebCache(profile.id, toml, syncedAt)
+
+        override fun publish(status: RuntimeStatus) {
+            // A stopped/replaced session must not overwrite STOPPING/STOPPED.
+            val session = owner ?: return
+            if (webSession !== session || mutableStatus.value.state == RuntimeState.STOPPING) return
+            this@EasyTierRuntimeCoordinator.publish(status)
+        }
+
+        override suspend fun startCachedInstance(): CachedStartResult {
+            val replay = when (val result = replayWebConfig(profile, globalSettings)) {
+                is WebConfigReplay.Success -> result
+                is WebConfigReplay.Failure -> return CachedStartResult.Failed(context.getString(result.messageRes))
+            }
+            val errors = ProfileValidator().validate(replay.profile, globalSettings)
+            if (errors.isNotEmpty()) return CachedStartResult.Failed(errors.values.first().resolve(context))
+            return try {
+                if (EasyTierJni.runNetworkInstance(replay.toml) != 0) {
+                    return CachedStartResult.Failed(nativeError(R.string.error_easytier_start_failed))
                 }
-                publish(mutableStatus.value)
-                pollWebLive(session, effective)
-                return mutableStatus.value
+                val status = when (profile.tunMode) {
+                    TunMode.VPN_SERVICE -> vpn.start(replay.profile, replay.toml, globalSettings)
+                    else -> RuntimeStatus(RuntimeState.RUNNING, profile.id, profile.tunMode, null, null, null)
+                }
+                if (status.state == RuntimeState.ERROR) {
+                    CachedStartResult.Failed(status.error ?: context.getString(R.string.error_easytier_start_failed))
+                } else {
+                    CachedStartResult.Started(status)
+                }
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: Throwable) {
+                CachedStartResult.Failed(error.message ?: context.getString(R.string.error_easytier_start_failed))
             }
+        }
 
-            is WebStartSource.Cached -> {
-                session.usingCache = true
-                session.lastSyncedAt = source.cachedAt
-                // The client keeps retrying in the background; if the server
-                // delivers a configuration later, promoteWebSession() switches
-                // the session over without a user action.
-                return startCachedWebLocked(session, effective, globalSettings)
-            }
+        override fun attachTun(instanceName: String, tun: WebTunConfig) {
+            vpn.startManaged(profile, instanceName, tun.enableMagicDns, tun.mtu, tun.manualRoutes)
+        }
 
-            WebStartSource.Unavailable -> {
-                stopWebSessionLocked(session)
-                return failure(effective, context.getString(R.string.error_web_no_cache))
-            }
-        }
-    }
+        override fun resetTun() = vpn.resetEstablishState()
 
-    /**
-     * Starts the cached server configuration as an ordinary local instance. The
-     * cache is replayed with the profile id as the instance name and the
-     * profile's TUN mode, so the regular transports/pollers apply unchanged.
-     */
-    private suspend fun startCachedWebLocked(
-        session: WebSession,
-        profile: EasyTierProfile,
-        globalSettings: GlobalSettings,
-    ): RuntimeStatus {
-        val replay = when (val result = replayWebConfig(profile, globalSettings)) {
-            is WebConfigReplay.Success -> result
-            is WebConfigReplay.Failure -> {
-                stopWebSessionLocked(session)
-                return failure(profile, context.getString(result.messageRes))
-            }
-        }
-        val errors = ProfileValidator().validate(replay.profile, globalSettings)
-        if (errors.isNotEmpty()) {
-            stopWebSessionLocked(session)
-            return failure(profile, errors.values.first().resolve(context))
-        }
-        return when (profile.tunMode) {
-            TunMode.NO_TUN -> startNoTun(replay.profile, replay.toml, clearInstances = false)
-            TunMode.VPN_SERVICE -> startVpn(replay.profile, replay.toml, globalSettings, clearInstances = false)
-            TunMode.ROOT_TUN -> failure(profile, context.getString(R.string.error_web_managed_root_unsupported))
-        }
-    }
+        override fun establishTun(ipv4Cidr: String, peerRoutes: List<String>): RuntimeStatus =
+            vpn.establishWhenResolved(profile, ipv4Cidr, peerRoutes)
 
-    /** Starts the core's client for [session]. Returns false when the JNI call failed. */
-    private suspend fun startWebClient(session: WebSession, profile: EasyTierProfile): Boolean {
-        val machineId = profileRepository.machineId()
-        val started = runCatching {
-            webBridge.start(
-                url = profile.configServerUrl.orEmpty(),
-                hostname = profile.hostname,
-                machineId = machineId,
-            ) { json ->
-                // Core thread: hand off and return; JNI calls are rejected here.
-                session.rawEvents.trySend(json)
-            }
+        override suspend fun stopTun() = vpn.stop()
+
+        override fun log(message: String) {
+            Log.i(TAG, message)
         }
-        if (started.isFailure || started.getOrDefault(-1) != 0) {
-            Log.w(TAG, "config-server start failed: ${started.exceptionOrNull()?.javaClass?.simpleName ?: "result"}")
-            return false
-        }
-        session.clientStarted = true
-        return true
     }
 
     /**
      * One-shot config-server sync for the editor's "Sync now" action.
      *
-     * Refused while a session is running; otherwise starts the core client,
-     * waits (bounded) for the first applied configuration, stops the client
-     * again and returns the TOML. Nothing is persisted here: the caller decides
-     * whether the profile it belongs to is already stored.
+     * Refused while a session is running; otherwise starts the core client, waits
+     * with the same deadlines as Connect ([runWebConfigSync]), stops the client
+     * again and returns the TOML or the reason it failed. Nothing is persisted
+     * here: the caller decides whether the profile it belongs to is already stored.
      */
-    suspend fun syncWebManagedConfig(profile: EasyTierProfile): WebSyncResult = mutex.withLock {
-        if (activeProfile != null) return@withLock WebSyncResult.Failure(R.string.error_web_sync_while_running)
-        val effective = profile.withDeviceHostnameIfBlank(context)
-        configServerUrlProblem(effective.configServerUrl)?.let { problem ->
-            return@withLock WebSyncResult.Failure(configServerUrlMessage(problem))
-        }
-        val session = WebSession(effective.id, persistCache = false)
-        startWebEvents(session)
-        if (!startWebClient(session, effective)) {
-            stopWebSessionLocked(session)
-            return@withLock WebSyncResult.Failure(R.string.error_web_start_failed)
-        }
-        val received = withTimeoutOrNull(WEB_FIRST_CONFIG_TIMEOUT_MILLIS) { session.firstApplied.await() } != null
-        val toml = if (received) session.appliedToml else null
-        val instance = session.primaryInstance
-        val syncedAt = session.appliedAt
-        stopWebSessionLocked(session)
-        if (toml.isNullOrBlank() || instance.isNullOrBlank() || syncedAt == null) {
-            WebSyncResult.Failure(R.string.error_web_sync_unreachable)
-        } else {
-            WebSyncResult.Success(toml, instance, syncedAt)
-        }
-    }
-
-    /** Collects the core's config-server events for one session. */
-    private fun startWebEvents(session: WebSession) {
-        session.eventsJob = scope.launch {
-            for (json in session.rawEvents) {
-                if (!session.active) break
-                when (val event = parseConfigServerEvent(json)) {
-                    is ConfigServerEvent.Applied -> {
-                        val applied = withContext(Dispatchers.IO) {
-                            webAppliedConfig(runCatching { webBridge.configToml(event.instanceName) }.getOrNull())
-                        }
-                        if (applied == null) {
-                            Log.w(TAG, "config-server configuration for ${event.instanceName} is unavailable")
-                            continue
-                        }
-                        val now = System.currentTimeMillis()
-                        if (session.persistCache) persistWebCache(session.profileId, applied.toml, now)
-                        val isPrimary = session.primaryInstance.let { it == null || it == event.instanceName }
-                        if (isPrimary) {
-                            session.primaryInstance = event.instanceName
-                            session.appliedToml = applied.toml
-                            session.appliedAt = now
-                            session.lastSyncedAt = now
-                            session.primaryDns = applied.enableMagicDns
-                            session.primaryMtu = applied.mtu
-                            session.primaryManualRoutes = applied.manualRoutes
-                            session.primaryRemoved = false
-                            session.configVersion++
-                            session.firstApplied.complete(Unit)
-                            if (session.usingCache) promoteWebSession(session)
-                        } else if (session.extraNames.add(event.instanceName)) {
-                            session.extraNetworks = session.extraNames.size
-                        }
-                    }
-
-                    is ConfigServerEvent.Removed -> {
-                        // Also emitted right before an updated config is applied;
-                        // a later Applied event for the same instance clears it.
-                        if (event.instanceName == session.primaryInstance) session.primaryRemoved = true
-                    }
-
-                    ConfigServerEvent.Other -> Unit
-                }
+    suspend fun syncWebManagedConfig(profile: EasyTierProfile): WebSyncResult = scope.async {
+        mutex.withLock {
+            if (activeProfile != null) return@withLock WebSyncResult.Failure(R.string.error_web_sync_while_running)
+            val effective = profile.withDeviceHostnameIfBlank(context)
+            configServerUrlProblem(effective.configServerUrl)?.let { problem ->
+                return@withLock WebSyncResult.Failure(configServerUrlMessage(problem))
             }
+            runWebConfigSync(
+                bridge = webBridge,
+                url = effective.configServerUrl.orEmpty(),
+                hostname = effective.hostname,
+                machineId = profileRepository.machineId(),
+                now = System::currentTimeMillis,
+            )
         }
-    }
-
-    /** Switches a cached session to the configuration the server just delivered. */
-    private suspend fun promoteWebSession(session: WebSession) = mutex.withLock {
-        if (webSession !== session) return@withLock
-        val profile = activeProfile ?: return@withLock
-        if (!session.usingCache) return@withLock
-        val instance = session.primaryInstance ?: return@withLock
-        if (profile.tunMode == TunMode.VPN_SERVICE) {
-            vpn.startManaged(profile, instance, session.primaryDns, session.primaryMtu, session.primaryManualRoutes)
-            session.needsLocalRemoval = true
-        } else {
-            // No TUN to move: drop the cached fallback instance immediately.
-            runCatching { webBridge.retainOnly(arrayOf(instance)) }
-        }
-        session.usingCache = false
-        session.lastSyncedAt = session.appliedAt ?: session.lastSyncedAt
-        pollJob?.cancelAndJoin()
-        pollWebLive(session, profile)
-        publish(mutableStatus.value)
-        Log.i(TAG, "config-server session switched to the live configuration")
-    }
-
-    /**
-     * Polls the core-managed instance and attaches the TUN to it. Peers, hostname
-     * and NAT type come from collectNetworkInfos exactly like a local instance.
-     */
-    private fun pollWebLive(session: WebSession, profile: EasyTierProfile) {
-        pollJob?.cancel()
-        pollJob = scope.launch {
-            val exitDetector = CoreExitDetector()
-            var attachedVersion = -1
-            var removedFallback = false
-            while (mutableStatus.value.state in setOf(RuntimeState.STARTING, RuntimeState.RUNNING)) {
-                val instance = session.primaryInstance
-                if (instance == null) {
-                    delay(1_000)
-                    continue
-                }
-                val info = runCatching { EasyTierJni.collectNetworkInfos(1)?.networkInfo(instance) }
-                    .onFailure { Log.w(TAG, "collectNetworkInfos failed: ${it.message}") }
-                    .getOrNull()
-                if (exitDetector.onPoll(info)) {
-                    Log.w(TAG, "config-server instance is gone")
-                    failure(
-                        profile,
-                        context.getString(
-                            if (session.primaryRemoved) R.string.error_web_network_removed else R.string.error_core_stopped,
-                        ),
-                    )
-                    vpn.stop()
-                    runCatching { webBridge.stop() }
-                    return@launch
-                }
-                if (info != null) {
-                    if (!info.error.isNullOrBlank()) {
-                        failure(profile, info.error)
-                        vpn.stop()
-                        runCatching { webBridge.stop() }
-                        return@launch
-                    }
-                    if (!info.virtualIpv4.isNullOrBlank() && profile.tunMode == TunMode.VPN_SERVICE) {
-                        if (attachedVersion != session.configVersion) {
-                            // A re-applied config replaced the core instance; its old fd is gone.
-                            vpn.resetEstablishState()
-                            attachedVersion = session.configVersion
-                        }
-                        val status = vpn.establishWhenResolved(profile, info.virtualIpv4, info.routes)
-                        publish(status.copy(peers = info.peers, hostname = info.hostname, natType = info.natType))
-                        if (session.needsLocalRemoval && !removedFallback && status.state == RuntimeState.RUNNING) {
-                            // Keep only the managed instance; the cached fallback is no longer needed.
-                            runCatching { webBridge.retainOnly(arrayOf(instance)) }
-                            removedFallback = true
-                            session.needsLocalRemoval = false
-                        }
-                    } else {
-                        publish(
-                            mutableStatus.value.copy(
-                                virtualIpv4 = info.virtualIpv4 ?: mutableStatus.value.virtualIpv4,
-                                peers = info.peers,
-                                hostname = info.hostname,
-                                natType = info.natType,
-                            ),
-                        )
-                    }
-                }
-                // STARTING polls faster to resolve the virtual IPv4 quickly.
-                delay(if (mutableStatus.value.state == RuntimeState.RUNNING) 5_000 else 2_000)
-            }
-        }
-    }
-
-    private suspend fun stopWebSessionLocked(session: WebSession) {
-        session.active = false
-        session.eventsJob?.cancelAndJoin()
-        session.eventsJob = null
-        session.rawEvents.close()
-        session.clientStarted = false
-        runCatching { webBridge.stop() }
-        if (webSession === session) webSession = null
-    }
+    }.await()
 
     /** Persists a successful sync; the cache is only ever written on success. */
     private suspend fun persistWebCache(profileId: String, toml: String, syncedAt: Long) {
@@ -522,17 +350,17 @@ class EasyTierRuntimeCoordinator private constructor(
     }
 
     /**
-     * Publishes a status decorated with the web-session fields. The core's
-     * connected flag is polled here (cheap JNI call) so the dashboard reflects
-     * reconnects without an extra timer.
+     * Publishes [status]. A stage only survives while STARTING (or RUNNING on a
+     * cached configuration); an adopted web-managed instance keeps its web fields.
      */
     private fun publish(status: RuntimeStatus) {
-        val session = webSession
-        mutableStatus.value = if (session != null && session.profileId == status.profileId) {
-            status.copy(web = session.toStatus(webBridge.isConnected()))
-        } else {
-            status
-        }
+        var value = status
+        val adopted = adoptedWeb
+        if (adopted != null && value.web == null && value.profileId == activeProfile?.id) value = value.copy(web = adopted)
+        val keepStage = value.state == RuntimeState.STARTING ||
+            (value.state == RuntimeState.RUNNING && value.stage == ConnectionStage.USING_CACHED)
+        if (!keepStage && value.stage != null) value = value.copy(stage = null)
+        mutableStatus.value = value
     }
 
     /**
@@ -544,28 +372,34 @@ class EasyTierRuntimeCoordinator private constructor(
     private suspend fun autoRefreshBeforeStart(profile: EasyTierProfile, globalSettings: GlobalSettings): EasyTierProfile {
         if (!shouldAutoRefresh(profile, System.currentTimeMillis())) return profile
         val now = System.currentTimeMillis()
-        // The budget only covers a hung DNS/parse; the HTTP timeouts below are
+        // The fetch blocks in HttpURLConnection, which cancellation cannot
+        // interrupt: run it as its own job and only *await* it here, so a
+        // Disconnect during the refresh returns at once (the result is dropped).
+        val fetch = scope.async {
+            autoRefreshProfile(
+                profile = profile,
+                nowMillis = now,
+                load = { url ->
+                    ProfileLinkSource.load(url, fetch = { uri ->
+                        fetchConfigText(uri, AUTO_REFRESH_TIMEOUT_MILLIS.toInt())
+                    })
+                },
+                // Same validation a normal start performs, on the effective
+                // profile (global overrides + hostname auto-fill).
+                validate = { candidate ->
+                    ProfileValidator()
+                        .validate(globalSettings.mergeInto(candidate.withDeviceHostnameIfBlank(context)), globalSettings)
+                        .isEmpty()
+                },
+            )
+        }
+        // The budget only covers a hung DNS/parse; the HTTP timeouts above are
         // what normally bound a dead link. It is generous enough that a slow
         // but successful fetch is still applied.
-        val result = withTimeoutOrNull(AUTO_REFRESH_BUDGET_MILLIS) {
-            withContext(Dispatchers.IO) {
-                autoRefreshProfile(
-                    profile = profile,
-                    nowMillis = now,
-                    load = { url ->
-                        ProfileLinkSource.load(url, fetch = { uri ->
-                            fetchConfigText(uri, AUTO_REFRESH_TIMEOUT_MILLIS.toInt())
-                        })
-                    },
-                    // Same validation a normal start performs, on the effective
-                    // profile (global overrides + hostname auto-fill).
-                    validate = { candidate ->
-                        ProfileValidator()
-                            .validate(globalSettings.mergeInto(candidate.withDeviceHostnameIfBlank(context)), globalSettings)
-                            .isEmpty()
-                    },
-                )
-            }
+        val result = try {
+            withTimeoutOrNull(AUTO_REFRESH_BUDGET_MILLIS) { fetch.await() }
+        } finally {
+            if (!fetch.isCompleted) fetch.cancel()
         }
         return when (result) {
             null -> {
@@ -592,19 +426,23 @@ class EasyTierRuntimeCoordinator private constructor(
     }
 
     /**
-     * Launches [start] in the coordinator's own [scope] (SupervisorJob + Dispatchers.IO),
-     * decoupled from the caller's coroutine context. The returned [Job] can be awaited
-     * for completion but cancelling it does NOT abort the start operation — the
-     * SupervisorJob keeps [start] running until it settles on its own.
-     *
-     * Used by [BootCompletedReceiver] so its 8s `withTimeoutOrNull` wait only abandons
-     * *waiting* for the result, not the start operation itself. This ensures `bind()`
-     * and `remote.start(...)` complete even when boot-time root process startup is slow.
+     * Disconnect. Cancels a pending start (refresh, waiting for the server)
+     * instead of waiting for it, shows STOPPING at once and tears the session
+     * down in the coordinator's scope, so cancelling the caller cannot leave it
+     * half-stopped. Android's VPN is closed before this returns.
      */
-    fun startDetached(profile: EasyTierProfile, globalSettings: GlobalSettings = GlobalSettings()): Job =
-        scope.launch { start(profile, globalSettings) }
-
-    suspend fun stop(): RuntimeStatus = mutex.withLock { stopLocked() }
+    suspend fun stop(): RuntimeStatus {
+        val pending = synchronized(startLock) { startJob.also { startJob = null } }
+        pending?.cancel()
+        val current = mutableStatus.value
+        if (current.state == RuntimeState.STARTING || current.state == RuntimeState.RUNNING) {
+            publish(current.copy(state = RuntimeState.STOPPING))
+        }
+        return scope.async {
+            pending?.join()
+            mutex.withLock { stopLocked() }
+        }.await()
+    }
 
     /**
      * Attempts to reconnect to a root daemon left running by a previous app process
@@ -616,16 +454,20 @@ class EasyTierRuntimeCoordinator private constructor(
      * Safe to call on every app launch: it is a no-op when no daemon is running
      * (state STOPPED) and when the active transport is VPN_SERVICE.
      */
-    suspend fun attachOrphanRoot(profileLookup: suspend (String) -> EasyTierProfile?) = mutex.withLock {
+    suspend fun attachOrphanRoot(profileLookup: suspend (String) -> EasyTierProfile?) = scope.async {
+        mutex.withLock { attachOrphanRootLocked(profileLookup) }
+    }.await()
+
+    private suspend fun attachOrphanRootLocked(profileLookup: suspend (String) -> EasyTierProfile?) {
         // Skip if a session is already active in this process.
-        if (activeProfile != null) return@withLock
-        val rootStatus = root.attach() ?: return@withLock
+        if (activeProfile != null) return
+        val rootStatus = root.attach() ?: return
         val profileId = rootStatus.profileId
         val profile = if (profileId != null) profileLookup(profileId) else null
         if (profile == null) {
             // Profile was deleted while the app was gone — stop the orphan.
             root.stop()
-            return@withLock
+            return
         }
         activeProfile = profile
         val status = root.adopt(rootStatus, profile)
@@ -647,33 +489,37 @@ class EasyTierRuntimeCoordinator private constructor(
     suspend fun attachRunningInstance(
         globalSettings: GlobalSettings,
         profileLookup: suspend (String) -> EasyTierProfile?,
-    ) = mutex.withLock {
-        if (activeProfile != null) return@withLock
-        val raw = runCatching { EasyTierJni.collectNetworkInfos(1) }.getOrNull() ?: return@withLock
+    ) = scope.async {
+        mutex.withLock { attachRunningInstanceLocked(profileLookup) }
+    }.await()
+
+    private suspend fun attachRunningInstanceLocked(profileLookup: suspend (String) -> EasyTierProfile?) {
+        if (activeProfile != null) return
+        val raw = runCatching { EasyTierJni.collectNetworkInfos(1) }.getOrNull() ?: return
         val map = runCatching {
             Json.parseToJsonElement(raw).jsonObject["map"]?.jsonObject
-        }.getOrNull() ?: return@withLock
-        if (map.isEmpty()) return@withLock
+        }.getOrNull() ?: return
+        if (map.isEmpty()) return
         // Find the first running instance without an error.
         val entry = map.entries.firstOrNull { (_, value) ->
             val obj = value.jsonObject
             obj["error_msg"]?.jsonPrimitive?.content.isNullOrBlank()
-        } ?: return@withLock
+        } ?: return
         val profileId = entry.key
         val profile = profileLookup(profileId) ?: run {
             // Instance running but profile deleted — release it so it doesn't linger.
-            EasyTierJni.retainNetworkInstance(null)
-            return@withLock
+            runCatching { EasyTierJni.retainNetworkInstance(null) }
+            return
         }
         activeProfile = profile
         if (profile.isWebManaged) {
-            // A web-managed instance that survived in this process runs the cached
-            // configuration; the config-server client itself is per-process.
-            webSession = WebSession(profile.id).apply {
-                usingCache = profile.cachedToml != null
-                lastSyncedAt = profile.cachedAt
-                appliedToml = profile.cachedToml
-            }
+            // A web-managed instance found by profile id is the cached replay; no
+            // config-server client runs for it.
+            adoptedWeb = WebSessionStatus(
+                serverState = WebServerState.DISCONNECTED,
+                origin = WebConfigOrigin.CACHED,
+                lastSyncedAt = profile.cachedAt,
+            )
         }
         val info = raw.networkInfo(profileId)
         when (profile.tunMode) {
@@ -703,7 +549,7 @@ class EasyTierRuntimeCoordinator private constructor(
                 // ROOT_TUN should not reach here (EasyTier runs in the root daemon
                 // process, not in-process). Clear state so attachOrphanRoot can handle it.
                 activeProfile = null
-                webSession = null
+                adoptedWeb = null
             }
         }
     }
@@ -712,29 +558,27 @@ class EasyTierRuntimeCoordinator private constructor(
         profile: EasyTierProfile,
         toml: String,
         globalSettings: GlobalSettings,
-        clearInstances: Boolean = true,
     ): RuntimeStatus = try {
-        if (clearInstances) EasyTierJni.retainNetworkInstance(null)
+        EasyTierJni.retainNetworkInstance(null)
         require(EasyTierJni.runNetworkInstance(toml) == 0) { nativeError(R.string.error_easytier_start_failed) }
+        publishPermissionStageIfNeeded(profile)
         vpn.start(profile, toml, globalSettings).also {
-            publish(it)
+            publish(if (it.state == RuntimeState.STARTING) it.copy(stage = ConnectionStage.CREATING_VPN) else it)
             if (it.state == RuntimeState.STARTING || it.state == RuntimeState.RUNNING) pollVpn()
         }
     } catch (cancellation: CancellationException) {
-        // External cancellation (e.g. BootCompletedReceiver's 8s budget): the EasyTier
-        // core is already running in-process — do NOT release it or stop the VPN. The
-        // caller intentionally bailed without waiting; a later app launch re-attaches
-        // via attachRunningInstance().
+        // Cancelled by stop() (or a newer start): activeProfile is already set, so
+        // the stopLocked() that follows tears down whatever was started.
         throw cancellation
     } catch (error: Throwable) {
         vpn.stop()
-        if (clearInstances) runCatching { EasyTierJni.retainNetworkInstance(null) }
+        runCatching { EasyTierJni.retainNetworkInstance(null) }
         failure(profile, error.message ?: nativeError(R.string.error_easytier_start_failed))
     }
 
     private suspend fun startRoot(profile: EasyTierProfile, toml: String, globalSettings: GlobalSettings): RuntimeStatus {
         val status = root.start(profile, toml, globalSettings)
-        publish(status)
+        publish(if (status.state == RuntimeState.STARTING) status.copy(stage = ConnectionStage.STARTING_NETWORK) else status)
         if (status.state == RuntimeState.RUNNING || status.state == RuntimeState.STARTING) pollRoot()
         return status
     }
@@ -745,66 +589,65 @@ class EasyTierRuntimeCoordinator private constructor(
      * collectNetworkInfos, so we poll those for UI updates — but never call
      * establishWhenResolved() or root.setTunFd(), leaving the system without a TUN.
      */
-    private suspend fun startNoTun(
+    private fun startNoTun(
         profile: EasyTierProfile,
         toml: String,
-        clearInstances: Boolean = true,
     ): RuntimeStatus = try {
-        if (clearInstances) EasyTierJni.retainNetworkInstance(null)
+        EasyTierJni.retainNetworkInstance(null)
         require(EasyTierJni.runNetworkInstance(toml) == 0) { nativeError(R.string.error_easytier_start_failed) }
         publish(RuntimeStatus(RuntimeState.RUNNING, profile.id, profile.tunMode, null, null, null))
         pollNoTun()
         mutableStatus.value
-    } catch (cancellation: CancellationException) {
-        // External cancellation (e.g. BootCompletedReceiver's 8s budget): the EasyTier
-        // core is already running in-process — do NOT release it. The caller
-        // intentionally bailed without waiting; a later app launch re-attaches via
-        // attachRunningInstance().
-        throw cancellation
     } catch (error: Throwable) {
-        if (clearInstances) runCatching { EasyTierJni.retainNetworkInstance(null) }
+        runCatching { EasyTierJni.retainNetworkInstance(null) }
         failure(profile, error.message ?: nativeError(R.string.error_easytier_start_failed))
     }
 
-    private suspend fun stopLocked(): RuntimeStatus {
+    /**
+     * Tears the current session down: poll loop, config-server session (its
+     * latest configuration is cached first, then the client deletes the server's
+     * instances), local instances, and Android's VPN. With [final] the result is
+     * published as STOPPED; a start passes false and publishes its own stage.
+     */
+    private suspend fun stopLocked(final: Boolean = true): RuntimeStatus {
         // cancelAndJoin (instead of cancel) ensures the poll coroutine has fully
-        // terminated before we call stopService(). Otherwise a late establishWhenResolved()
-        // call could post a startForegroundService intent AFTER stopService(), causing
+        // terminated before the VPN is stopped. Otherwise a late establishWhenResolved()
+        // call could post a startForegroundService intent AFTER the stop, causing
         // EasyTierVpnService to be re-activated and leaving the system VPN up.
         pollJob?.cancelAndJoin()
         pollJob = null
-        webSession?.let { session ->
-            // Capture the latest effective config (the server can patch a running
-            // instance without a new apply event) before the client removes it.
-            val instance = session.primaryInstance
-            if (!session.usingCache && !instance.isNullOrBlank()) {
-                val toml = runCatching { webBridge.configToml(instance) }.getOrNull()
-                cacheableWebConfig(toml)?.let { persistWebCache(session.profileId, it, System.currentTimeMillis()) }
-            }
-            stopWebSessionLocked(session)
+        val session = webSession
+        if (session != null) {
+            webSession = null // drops the session's late publishes
+            webJob?.cancelAndJoin()
+            runCatching { session.captureOnStop() }
+                .onFailure { Log.w(TAG, "could not capture the config-server configuration: ${it.javaClass.simpleName}") }
+            runCatching { webBridge.stop() }
         }
-        webSession = null
+        webJob = null
+        adoptedWeb = null
         val profile = activeProfile
         when (profile?.tunMode) {
             // no_tun sessions started in-process (NO_TUN mode) release the
             // EasyTier instance here; ROOT_TUN sessions always live in the root
             // daemon and are stopped via root.stop() below.
             TunMode.NO_TUN -> {
-                publish(mutableStatus.value.copy(state = RuntimeState.STOPPING))
+                if (final) publish(mutableStatus.value.copy(state = RuntimeState.STOPPING))
                 runCatching { EasyTierJni.retainNetworkInstance(null) }
             }
             TunMode.VPN_SERVICE -> {
-                publish(mutableStatus.value.copy(state = RuntimeState.STOPPING))
+                if (final) publish(mutableStatus.value.copy(state = RuntimeState.STOPPING))
                 // Core first: the core does not own the fd (close_fd_on_drop(false)),
                 // so it must be gone before the fd number is closed and reused.
                 runCatching { EasyTierJni.retainNetworkInstance(null) }
                 vpn.stop()
             }
             TunMode.ROOT_TUN -> root.stop()
-            null -> return mutableStatus.value.takeIf { it.state == RuntimeState.STOPPED } ?: RuntimeStatus.Stopped
+            null -> Unit
         }
         activeProfile = null
-        return RuntimeStatus.Stopped.also { mutableStatus.value = it }
+        if (final) mutableStatus.value = RuntimeStatus.Stopped
+        return RuntimeStatus.Stopped
     }
 
     private fun pollVpn() {
@@ -835,7 +678,8 @@ class EasyTierRuntimeCoordinator private constructor(
                     }
                     if (!info.virtualIpv4.isNullOrBlank()) {
                         val status = vpn.establishWhenResolved(profile, info.virtualIpv4, info.routes)
-                        publish(status.copy(peers = info.peers, hostname = info.hostname, natType = info.natType))
+                        val stage = if (status.state == RuntimeState.STARTING) ConnectionStage.CREATING_VPN else null
+                        publish(status.copy(peers = info.peers, hostname = info.hostname, natType = info.natType, stage = stage))
                     } else {
                         publish(mutableStatus.value.copy(hostname = info.hostname, natType = info.natType))
                     }

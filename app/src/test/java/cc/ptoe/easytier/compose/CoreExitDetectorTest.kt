@@ -99,4 +99,29 @@ class CoreExitDetectorTest {
         val detector = CoreExitDetector(missingThreshold = 1)
         assertTrue(detector.onPoll(null))
     }
+
+    @Test
+    fun `a replacement grace ignores the not-running window of the new instance`() {
+        // Config server replaces the instance (delete + run, same name, no delete event).
+        val detector = CoreExitDetector()
+        detector.onPoll(info(running = true), nowMillis = 1_000)
+        detector.startGrace(untilMillis = 21_000)
+        assertFalse(detector.onPoll(info(running = false), nowMillis = 2_000))
+        assertFalse(detector.onPoll(null, nowMillis = 4_000))
+        assertFalse(detector.onPoll(info(running = null), nowMillis = 20_000))
+        // Liveness must be observed afresh: no immediate trip after the grace either.
+        assertFalse(detector.onPoll(info(running = false), nowMillis = 22_000))
+        assertFalse(detector.onPoll(info(running = true), nowMillis = 24_000))
+        assertTrue(detector.onPoll(info(running = false), nowMillis = 26_000))
+    }
+
+    @Test
+    fun `after the grace a missing instance is still detected`() {
+        val detector = CoreExitDetector()
+        detector.startGrace(untilMillis = 10_000)
+        assertFalse(detector.onPoll(null, nowMillis = 9_000))
+        assertFalse(detector.onPoll(null, nowMillis = 11_000))
+        assertFalse(detector.onPoll(null, nowMillis = 13_000))
+        assertTrue(detector.onPoll(null, nowMillis = 15_000))
+    }
 }

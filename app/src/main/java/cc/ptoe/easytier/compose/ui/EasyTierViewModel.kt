@@ -141,7 +141,8 @@ class EasyTierViewModel(
     fun updateDraft(transform: (EasyTierProfile) -> EasyTierProfile) { draft.value = draft.value?.let(transform) }
 
     /**
-     * "Sync now" in the config-server profile editor: performs one bounded sync
+     * "Sync now" in the config-server profile editor: performs one sync (same
+     * wait and error reporting as Connect, see runWebConfigSync)
      * and stores the cache in the draft. An already-saved copy is updated only
      * when it still points at the same endpoint, so an edited URL never pairs a
      * stored profile with a cache from a different server.
@@ -169,7 +170,9 @@ class EasyTierViewModel(
                 }
             }
 
-            is WebSyncResult.Failure -> webSyncError.value = ValidationMessage.Resource(result.messageRes)
+            is WebSyncResult.Failure -> webSyncError.value = result.detail
+                ?.let { ValidationMessage.Detailed(result.messageRes, it) }
+                ?: ValidationMessage.Resource(result.messageRes)
         }
     }
 

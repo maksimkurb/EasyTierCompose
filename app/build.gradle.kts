@@ -249,6 +249,7 @@ dependencies {
     implementation(libs.kotlin.parcelize.runtime)
     implementation(libs.libsu.service)
     testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     androidTestImplementation(libs.androidx.espresso.core)

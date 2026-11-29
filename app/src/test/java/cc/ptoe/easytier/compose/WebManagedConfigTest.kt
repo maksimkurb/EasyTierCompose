@@ -2,7 +2,6 @@ package cc.ptoe.easytier.compose
 
 import cc.ptoe.easytier.compose.core.ConfigServerEvent
 import cc.ptoe.easytier.compose.core.WebConfigReplay
-import cc.ptoe.easytier.compose.core.WebStartSource
 import cc.ptoe.easytier.compose.core.cacheableWebConfig
 import cc.ptoe.easytier.compose.core.configRpcPayload
 import cc.ptoe.easytier.compose.core.parseConfigRpcResponse
@@ -10,7 +9,6 @@ import cc.ptoe.easytier.compose.core.parseConfigServerEvent
 import cc.ptoe.easytier.compose.core.replayWebConfig
 import cc.ptoe.easytier.compose.core.webCachedSummary
 import cc.ptoe.easytier.compose.core.webProfileAfterSync
-import cc.ptoe.easytier.compose.core.webStartSource
 import cc.ptoe.easytier.compose.data.EasyTierProfile
 import cc.ptoe.easytier.compose.data.GlobalSettings
 import cc.ptoe.easytier.compose.data.ProfileKind
@@ -136,29 +134,7 @@ class WebManagedConfigTest {
         assertEquals(99L, updated.cachedAt)
     }
 
-    // --- Live vs cached decision ------------------------------------------
-
-    @Test
-    fun `uses live when the server applied a config`() {
-        val source = webStartSource(webProfile(), deliveredToml, "lab")
-        assertEquals(WebStartSource.Live("lab", deliveredToml), source)
-    }
-
-    @Test
-    fun `falls back to the cache when the server delivered nothing`() {
-        val source = webStartSource(webProfile(), null, null)
-        assertEquals(WebStartSource.Cached(deliveredToml, 1_700_000_000_000), source)
-    }
-
-    @Test
-    fun `reports unavailable when there is neither server config nor cache`() {
-        assertEquals(
-            WebStartSource.Unavailable,
-            webStartSource(webProfile(cachedToml = null, cachedAt = null), null, null),
-        )
-    }
-
-    // --- Cached replay ------------------------------------------------------
+    // --- Cached configuration replay --------------------------------------
 
     @Test
     fun `replay keeps the network config but takes the profile identity`() {

@@ -16,11 +16,15 @@ sealed interface ValidationMessage {
     data class Resource(@param:StringRes val id: Int) : ValidationMessage
 
     data class Raw(val value: String) : ValidationMessage
+
+    /** A localized message followed by a technical detail on its own line (e.g. a server error). */
+    data class Detailed(@param:StringRes val id: Int, val detail: String) : ValidationMessage
 }
 
 fun ValidationMessage.resolve(context: Context): String = when (this) {
     is ValidationMessage.Resource -> context.getString(id)
     is ValidationMessage.Raw -> value
+    is ValidationMessage.Detailed -> context.getString(id) + "\n" + detail
 }
 
 class ProfileValidator(private val nativeParser: NativeConfigParser = EasyTierNativeConfigParser) {
