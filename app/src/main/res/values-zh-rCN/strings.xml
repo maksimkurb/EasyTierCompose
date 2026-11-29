@@ -450,6 +450,7 @@
     <string name="editor_config_server">配置服务器</string>
     <string name="editor_config_server_url">配置服务器 URL</string>
     <string name="editor_config_server_hint">EasyTier 内核连接此服务器并应用其下发的网络配置。收到的配置会缓存在本机，服务器不可达时使用。</string>
+    <string name="config_server_unverified_transport">传输未经验证：此 URL 并非以 wss:// 或 https:// 开头，无法验证服务器身份。令牌和网络配置（包括密钥）可能被截获。如果服务器支持，请使用 wss://。</string>
     <string name="editor_config_server_sync">立即同步</string>
     <string name="editor_config_server_syncing">正在同步…</string>
     <string name="editor_config_server_last_sync">上次同步：%1$s</string>

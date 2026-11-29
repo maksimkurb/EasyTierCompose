@@ -40,6 +40,7 @@ import cc.ptoe.easytier.compose.R
 import cc.ptoe.easytier.compose.core.ProfileLinkResult
 import cc.ptoe.easytier.compose.core.ProfileLinkSource
 import cc.ptoe.easytier.compose.core.ValidationMessage
+import cc.ptoe.easytier.compose.core.configServerTransportUnverified
 import cc.ptoe.easytier.compose.core.resolve
 import cc.ptoe.easytier.compose.core.webCachedSummary
 import cc.ptoe.easytier.compose.core.withImportedConfig
@@ -51,6 +52,7 @@ import cc.ptoe.easytier.compose.data.isWebManaged
 import cc.ptoe.easytier.compose.ui.components.AclField
 import cc.ptoe.easytier.compose.ui.components.ChoiceOption
 import cc.ptoe.easytier.compose.ui.components.ChoiceRow
+import cc.ptoe.easytier.compose.ui.components.ConfigServerTransportWarning
 import cc.ptoe.easytier.compose.ui.components.FormField
 import cc.ptoe.easytier.compose.ui.components.ListField
 import cc.ptoe.easytier.compose.ui.components.ManagedCredentialListField
@@ -183,6 +185,9 @@ internal fun ProfileEditorScreen(
                         // A different endpoint invalidates the cached configuration:
                         // it describes a network owned by the previous server.
                         update { it.copy(configServerUrl = v.ifBlank { null }, cachedToml = null, cachedAt = null) }
+                    }
+                    if (configServerTransportUnverified(profile.configServerUrl)) {
+                        ConfigServerTransportWarning()
                     }
                     Text(
                         stringResource(R.string.editor_config_server_hint),

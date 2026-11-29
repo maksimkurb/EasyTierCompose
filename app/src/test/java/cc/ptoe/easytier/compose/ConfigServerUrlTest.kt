@@ -2,9 +2,12 @@ package cc.ptoe.easytier.compose
 
 import cc.ptoe.easytier.compose.core.ConfigServerUrlProblem
 import cc.ptoe.easytier.compose.core.configServerHost
+import cc.ptoe.easytier.compose.core.configServerTransportUnverified
 import cc.ptoe.easytier.compose.core.configServerUrlProblem
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -56,6 +59,28 @@ class ConfigServerUrlTest {
     fun `missing value is reported separately`() {
         assertEquals(ConfigServerUrlProblem.MISSING, configServerUrlProblem(null))
         assertEquals(ConfigServerUrlProblem.MISSING, configServerUrlProblem("   "))
+    }
+
+    @Test
+    fun `wss and https count as verified transport`() {
+        listOf("wss://example.com/user", "  WSS://example.com/user ", "https://example.com/user", "HttpS://example.com/user")
+            .forEach { assertFalse(it, configServerTransportUnverified(it)) }
+    }
+
+    @Test
+    fun `every other supported scheme is unverified`() {
+        listOf("tcp", "udp", "ws", "wg", "quic", "faketcp", "unix", "http", "ring", "txt", "srv").forEach { scheme ->
+            assertTrue(scheme, configServerTransportUnverified("$scheme://example.com/user"))
+        }
+        assertTrue(configServerTransportUnverified(" WS://example.com/user"))
+        // Accepted by validation although it has no "//".
+        assertTrue(configServerTransportUnverified("unix:/tmp/server.sock/user"))
+    }
+
+    @Test
+    fun `no transport warning without a supported scheme`() {
+        listOf(null, "", "  ", "w", "ws", "wss", "example.com/user", "example.com:22020/user", "ftp://example.com/user")
+            .forEach { assertFalse("$it", configServerTransportUnverified(it)) }
     }
 
     @Test

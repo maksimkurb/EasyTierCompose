@@ -461,6 +461,7 @@
     <string name="editor_config_server">Config server</string>
     <string name="editor_config_server_url">Config server URL</string>
     <string name="editor_config_server_hint">The EasyTier core connects to this server and applies the network configuration it delivers. The received configuration is cached on this device and used when the server is unreachable.</string>
+    <string name="config_server_unverified_transport">Unverified transport: this URL does not start with wss:// or https://, so the server\'s identity is not verified. The token and the network configuration, including its secrets, can be intercepted. Use wss:// if your server supports it.</string>
     <string name="editor_config_server_sync">Sync now</string>
     <string name="editor_config_server_syncing">Syncing…</string>
     <string name="editor_config_server_last_sync">Last synchronized: %1$s</string>

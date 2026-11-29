@@ -487,6 +487,7 @@
     <string name="editor_config_server">Сервер конфигурации</string>
     <string name="editor_config_server_url">URL сервера конфигурации</string>
     <string name="editor_config_server_hint">Ядро EasyTier подключается к серверу и применяет передаваемую им конфигурацию сети. Полученная конфигурация сохраняется на устройстве и используется, когда сервер недоступен.</string>
+    <string name="config_server_unverified_transport">Соединение без проверки сервера: адрес начинается не с wss:// и не с https://, поэтому подлинность сервера не проверяется. Токен и конфигурацию сети, включая секреты, могут перехватить. Используйте wss://, если сервер это поддерживает.</string>
     <string name="editor_config_server_sync">Синхронизировать</string>
     <string name="editor_config_server_syncing">Синхронизация…</string>
     <string name="editor_config_server_last_sync">Последняя синхронизация: %1$s</string>

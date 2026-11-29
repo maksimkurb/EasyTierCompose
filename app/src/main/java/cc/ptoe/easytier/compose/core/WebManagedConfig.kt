@@ -55,6 +55,21 @@ private val CONFIG_SERVER_SCHEMES = setOf(
 /** Schemes that need a host; `unix` endpoints use a socket path instead. */
 private val HOSTLESS_SCHEMES = setOf("unix")
 
+/** Schemes whose connection authenticates the server through TLS. */
+private val VERIFIED_TRANSPORT_SCHEMES = setOf("wss", "https")
+
+/**
+ * True when [raw] uses a supported scheme that gives no verified transport, so
+ * the token and the delivered configuration can be intercepted. The UI warns
+ * about it but does not block it. This looks only at the scheme, so it also
+ * works on a URL that is still being typed; unsupported schemes are left to
+ * [configServerUrlProblem].
+ */
+internal fun configServerTransportUnverified(raw: String?): Boolean {
+    val scheme = raw?.trim().orEmpty().substringBefore(':', missingDelimiterValue = "").lowercase()
+    return scheme in CONFIG_SERVER_SCHEMES && scheme !in VERIFIED_TRANSPORT_SCHEMES
+}
+
 /**
  * Returns the first problem with [raw], or null when it is a config-server
  * endpoint the core accepts.
