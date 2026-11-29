@@ -59,10 +59,14 @@ abstract class BuildRustJniLibsTask : DefaultTask() {
     @get:Input
     abstract val ndkDir: Property<String>
 
-    /** `*.patch` files (relative to `patches/`) to apply to the core before building. */
+    /**
+     * `*.patch` file names (in `patches/`) to apply to the core before building, in order:
+     * the required ones from `patches/required.txt` first, then the optional `-PrustPatches`.
+     */
     @get:Input
     abstract val patchNames: ListProperty<String>
 
+    /** Contents of every patch in `patches/`, so editing a patch rebuilds the library. */
     @get:InputFiles
     @get:PathSensitive(PathSensitivity.RELATIVE)
     @get:IgnoreEmptyDirectories
@@ -194,7 +198,7 @@ abstract class BuildRustJniLibsTask : DefaultTask() {
 
         checkPrerequisites(core, abiList, env)
 
-        // Optional patches (off by default; see patches/README.md).
+        // Required patches plus any optional ones (see patches/README.md).
         val patches = patchNames.get().map { name ->
             val f = patchFiles.files.firstOrNull { it.name == name }
                 ?: throw GradleException("Patch '$name' not found in patches/")
@@ -205,6 +209,20 @@ abstract class BuildRustJniLibsTask : DefaultTask() {
         try {
             for (p in patches) {
                 logger.lifecycle("Applying patch ${p.name}")
+                val check = listOf("git", "apply", "--check", "--whitespace=nowarn", p.absolutePath)
+                if (run(check, core, ignoreExit = true, capture = true).first != 0) {
+                    val reverse = listOf("git", "apply", "-R", "--check", "--whitespace=nowarn", p.absolutePath)
+                    val alreadyApplied = run(reverse, core, ignoreExit = true, capture = true).first == 0
+                    throw GradleException(
+                        if (alreadyApplied) {
+                            "Patch ${p.name} is already applied to EasyTier-Core (an interrupted build?).\n" +
+                                "Restore the submodule with:  git -C EasyTier-Core checkout -- ."
+                        } else {
+                            "Patch ${p.name} does not apply to EasyTier-Core. Is the submodule at the pinned " +
+                                "commit and clean? (git submodule update --init; git -C EasyTier-Core status)"
+                        }
+                    )
+                }
                 run(listOf("git", "apply", "--whitespace=nowarn", p.absolutePath), core)
                 applied += p
             }

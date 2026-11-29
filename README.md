@@ -144,7 +144,7 @@ the NDK or the patch list change.
 |---|---|
 | `-PrustAbis=arm64-v8a,x86_64` | build only some ABIs (faster local iteration; default: all three) |
 | `-PskipRustBuild -PrustJniLibsDir=<dir>` | skip Cargo and package an already built `<dir>/<abi>/libeasytier_android_jni.so` (used by CI) |
-| `-PrustPatches=<file>[,<file>]` | apply optional patches from [`patches/`](patches/README.md) to the core during the build |
+| `-PrustPatches=<file>[,<file>]` | also apply optional patches from [`patches/`](patches/README.md) to the core during the build (the required ones in `patches/required.txt`, such as verified TLS for the config server, are always applied) |
 
 `./gradlew :app:buildRustJniLibs` builds only the native libraries.
 
@@ -201,7 +201,7 @@ app/src/main/java/cc/ptoe/easytier/compose/
 └── ui/                          # Compose UI, ViewModel, theme
 buildSrc/                        # Gradle task that builds the Rust core (cargo-ndk)
 EasyTier-Core/                   # git submodule: https://github.com/EasyTier/EasyTier
-patches/                         # optional patches applied to the core at build time
+patches/                         # core patches applied at build time (required.txt: always; others: opt-in)
 ```
 
 Development conventions and architecture notes for contributors and AI agents: [AGENTS.md](AGENTS.md).

@@ -1,0 +1,731 @@
+From: EasyTierCompose <noreply@invalid>
+Subject: [PATCH] core/jni: expose config-server client status as JSON
+
+REQUIRED patch for EasyTier-Core (pinned commit 81487c3), listed in
+patches/required.txt. Applies on top of 0002-config-server-verified-tls.patch.
+
+Upstream only reports "connected", which is true as soon as the transport is up,
+even while the server rejects every heartbeat (unknown token, device blocked,
+invite expired/exhausted/revoked) or before the device is approved. This patch
+adds WebClient::status() and the JNI call
+
+    EasyTierJNI.configServerClientStatus(): String?
+
+which returns null when no client runs, otherwise:
+
+    {"connected":bool,"secure":bool,"encrypted":bool,
+     "last_heartbeat_ok_ms":long|null,"last_error":string|null}
+
+* connected: transport up (same as isConfigServerClientConnected()).
+* secure: that transport is TLS with a verified certificate chain and host name
+  (TunnelDialer::is_verified_tls; the native config-server dialer reports true
+  for a final wss transport, which 0002 always verifies).
+* encrypted: the session uses the web-secure (Noise) channel.
+* last_heartbeat_ok_ms: epoch ms of the last heartbeat the server accepted.
+* last_error: last dial/TLS/handshake failure, heartbeat failure with the
+  server's message, or "connection to config server closed"; token removed,
+  at most 512 bytes; cleared by the next accepted heartbeat.
+
+Tests: web_client.rs (fake config server accepting / rejecting heartbeats,
+failing dialer, error bookkeeping), easytier-ffi (JSON shape).
+
+---
+diff --git a/easytier-contrib/easytier-android-jni/src/config_server_api.rs b/easytier-contrib/easytier-android-jni/src/config_server_api.rs
+index 8590a120..df7ba00e 100644
+--- a/easytier-contrib/easytier-android-jni/src/config_server_api.rs
++++ b/easytier-contrib/easytier-android-jni/src/config_server_api.rs
+@@ -1,12 +1,12 @@
+ use std::ptr;
+ 
+ use easytier_ffi::{
+-    in_config_server_callback, is_config_server_client_connected, start_config_server_client,
+-    stop_config_server_client,
++    config_server_client_status_json, in_config_server_callback, is_config_server_client_connected,
++    start_config_server_client, stop_config_server_client,
+ };
+ use jni::JNIEnv;
+ use jni::objects::{JClass, JObject, JString};
+-use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jint};
++use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jint, jstring};
+ 
+ use crate::{
+     callback, error,
+@@ -138,3 +138,16 @@ pub(crate) fn is_config_server_client_connected_jni(_env: JNIEnv, _class: JClass
+         JNI_FALSE
+     }
+ }
++
++pub(crate) fn config_server_client_status_jni(mut env: JNIEnv, _class: JClass) -> jstring {
++    let Some(json) = config_server_client_status_json() else {
++        return ptr::null_mut();
++    };
++    match env.new_string(json) {
++        Ok(jstr) => jstr.into_raw(),
++        Err(_) => {
++            error::throw_exception(&mut env, "Failed to create config server status string");
++            ptr::null_mut()
++        }
++    }
++}
+diff --git a/easytier-contrib/easytier-android-jni/src/lib.rs b/easytier-contrib/easytier-android-jni/src/lib.rs
+index e70180d8..b65a55c7 100644
+--- a/easytier-contrib/easytier-android-jni/src/lib.rs
++++ b/easytier-contrib/easytier-android-jni/src/lib.rs
+@@ -18,6 +18,7 @@
+ //!   start the managed remote config client.
+ //! - `stopConfigServerClient()`: stop the managed client and release its Java callback.
+ //! - `isConfigServerClientConnected()`: return whether the managed client is connected.
++//! - `configServerClientStatus()`: return the managed client's status as JSON.
+ //!
+ //! Error API:
+ //! - `getLastError()`: return the latest FFI/JNI error string for the calling thread.
+@@ -251,3 +252,25 @@ pub extern "system" fn Java_com_easytier_jni_EasyTierJNI_isConfigServerClientCon
+     logger::init();
+     config_server_api::is_config_server_client_connected_jni(env, class)
+ }
++
++/// Report the managed config-server client's status.
++///
++/// Java signature:
++/// `EasyTierJNI.configServerClientStatus(): String?`
++///
++/// Returns null when no client exists, otherwise a JSON object:
++/// `{"connected":bool,"secure":bool,"encrypted":bool,"last_heartbeat_ok_ms":long|null,"last_error":string|null}`.
++/// `connected`: transport up. `secure`: that transport is TLS with a verified
++/// certificate chain and host name. `encrypted`: the RPC session uses the
++/// web-secure (Noise) channel. `last_heartbeat_ok_ms`: epoch ms of the last
++/// heartbeat the server accepted. `last_error`: last dial/TLS/handshake/heartbeat
++/// failure (server rejections included), token removed; cleared by an accepted
++/// heartbeat. Does not throw.
++#[unsafe(no_mangle)]
++pub extern "system" fn Java_com_easytier_jni_EasyTierJNI_configServerClientStatus(
++    env: JNIEnv,
++    class: JClass,
++) -> jstring {
++    logger::init();
++    config_server_api::config_server_client_status_jni(env, class)
++}
+diff --git a/easytier-contrib/easytier-ffi/src/config_server.rs b/easytier-contrib/easytier-ffi/src/config_server.rs
+index ece1e388..c7b1c29a 100644
+--- a/easytier-contrib/easytier-ffi/src/config_server.rs
++++ b/easytier-contrib/easytier-ffi/src/config_server.rs
+@@ -480,3 +480,57 @@ pub(crate) fn is_config_server_client_connected() -> c_int {
+         .map(i32::from)
+         .unwrap_or(0)
+ }
++
++/// JSON object with the managed config-server client's status, or `None` when no
++/// client exists:
++///
++/// `{"connected":bool,"secure":bool,"encrypted":bool,"last_heartbeat_ok_ms":int|null,"last_error":string|null}`
++///
++/// See `easytier_core::management::WebClientStatus` for the field semantics. The
++/// values never contain the access token.
++pub fn config_server_client_status_json() -> Option<String> {
++    let status = CONFIG_SERVER_CLIENT
++        .lock()
++        .ok()?
++        .as_ref()
++        .map(|managed| managed.client.status())?;
++    Some(status_json(&status))
++}
++
++fn status_json(status: &easytier::web_client::WebClientStatus) -> String {
++    serde_json::json!({
++        "connected": status.connected,
++        "secure": status.secure,
++        "encrypted": status.encrypted,
++        "last_heartbeat_ok_ms": status.last_heartbeat_ok_ms,
++        "last_error": status.last_error,
++    })
++    .to_string()
++}
++
++#[cfg(test)]
++mod status_tests {
++    #[test]
++    fn status_json_shape() {
++        let json: serde_json::Value = serde_json::from_str(&super::status_json(
++            &easytier::web_client::WebClientStatus {
++                connected: true,
++                secure: true,
++                encrypted: false,
++                last_heartbeat_ok_ms: Some(1_764_500_000_000),
++                last_error: None,
++            },
++        ))
++        .unwrap();
++        assert_eq!(
++            json,
++            serde_json::json!({
++                "connected": true,
++                "secure": true,
++                "encrypted": false,
++                "last_heartbeat_ok_ms": 1_764_500_000_000_i64,
++                "last_error": null,
++            })
++        );
++    }
++}
+diff --git a/easytier-contrib/easytier-ffi/src/lib.rs b/easytier-contrib/easytier-ffi/src/lib.rs
+index 6c332c89..c8df23f3 100644
+--- a/easytier-contrib/easytier-ffi/src/lib.rs
++++ b/easytier-contrib/easytier-ffi/src/lib.rs
+@@ -18,6 +18,7 @@
+ //! - `start_config_server_client`: start the managed remote config client.
+ //! - `stop_config_server_client`: stop the remote config client and its managed instances.
+ //! - `is_config_server_client_connected`: report whether the client is connected.
++//! - `config_server_client_status_json` (Rust API only): client status as JSON.
+ //!
+ //! Data plane APIs, enabled by the `ffi-dataplane` feature:
+ //! - `data_plane_session_open` / `data_plane_session_close`: own one instance session.
+@@ -43,7 +44,10 @@ mod types;
+ #[cfg(test)]
+ mod tests;
+ 
+-pub use config_server::{in_config_server_callback, validate_config_server_client_options};
++pub use config_server::{
++    config_server_client_status_json, in_config_server_callback,
++    validate_config_server_client_options,
++};
+ pub use types::{
+     ConfigServerEventCallback, DataPlaneCompletion, DataPlaneSocketAddr, KeyValuePair,
+ };
+diff --git a/easytier-core/src/connectivity/protocol/raw.rs b/easytier-core/src/connectivity/protocol/raw.rs
+index 8c05ab8e..2fb3126d 100644
+--- a/easytier-core/src/connectivity/protocol/raw.rs
++++ b/easytier-core/src/connectivity/protocol/raw.rs
+@@ -37,6 +37,14 @@ pub trait TunnelDialer: Send + Sync + 'static {
+     async fn connect(&self) -> anyhow::Result<Box<dyn Tunnel>>;
+ 
+     fn remote_url(&self) -> Url;
++
++    /// Whether `tunnel`, as returned by [`Self::connect`], runs over TLS whose
++    /// certificate chain and host name were verified. Reported in the web-client
++    /// status; dialers that cannot tell keep the default `false`.
++    fn is_verified_tls(&self, tunnel: &dyn Tunnel) -> bool {
++        let _ = tunnel;
++        false
++    }
+ }
+ 
+ /// Core-owned raw TCP Tunnel connector over an injected socket factory.
+diff --git a/easytier-core/src/management/full/mod.rs b/easytier-core/src/management/full/mod.rs
+index 796e6edb..c7ff2136 100644
+--- a/easytier-core/src/management/full/mod.rs
++++ b/easytier-core/src/management/full/mod.rs
+@@ -50,8 +50,8 @@ pub use process_rpc::{
+ #[cfg(target_os = "wasi")]
+ pub(crate) use web_client::WebClientBackend;
+ pub use web_client::{
+-    ConfigServerEndpoint, REDACTED, WebClient, WebClientConfig, redact_config_server_url,
+-    redact_token,
++    ConfigServerEndpoint, REDACTED, WebClient, WebClientConfig, WebClientStatus,
++    redact_config_server_url, redact_token,
+ };
+ 
+ #[cfg(feature = "management")]
+diff --git a/easytier-core/src/management/full/web_client.rs b/easytier-core/src/management/full/web_client.rs
+index 1ac82a8d..d045e074 100644
+--- a/easytier-core/src/management/full/web_client.rs
++++ b/easytier-core/src/management/full/web_client.rs
+@@ -148,6 +148,90 @@ impl ConfigServerEndpoint {
+     }
+ }
+ 
++/// Snapshot of the config-server client state, for UIs.
++#[derive(Debug, Clone, Default, PartialEq, Eq)]
++pub struct WebClientStatus {
++    /// The transport to the config server is up (set as soon as a dial succeeds,
++    /// before any heartbeat).
++    pub connected: bool,
++    /// The current connection runs over TLS whose certificate chain and host name
++    /// were verified (see [`TunnelDialer::is_verified_tls`]).
++    pub secure: bool,
++    /// The current RPC session uses the web-secure (Noise) encrypted channel.
++    pub encrypted: bool,
++    /// Unix epoch milliseconds of the last heartbeat the server accepted.
++    pub last_heartbeat_ok_ms: Option<i64>,
++    /// Last failure: dial/TLS error, secure handshake failure, heartbeat rejection
++    /// (server error message) or connection loss. The token is removed. Cleared by
++    /// the next accepted heartbeat.
++    pub last_error: Option<String>,
++}
++
++/// Longest `last_error` kept, in bytes (discovery errors can embed a response body).
++const MAX_STATUS_ERROR_LEN: usize = 512;
++
++#[derive(Default)]
++struct WebClientStatusCell {
++    inner: std::sync::Mutex<WebClientStatus>,
++}
++
++impl WebClientStatusCell {
++    fn update(&self, f: impl FnOnce(&mut WebClientStatus)) {
++        let mut guard = self
++            .inner
++            .lock()
++            .unwrap_or_else(|poisoned| poisoned.into_inner());
++        f(&mut guard);
++    }
++
++    fn snapshot(&self) -> WebClientStatus {
++        self.inner
++            .lock()
++            .unwrap_or_else(|poisoned| poisoned.into_inner())
++            .clone()
++    }
++
++    fn set_error(&self, token: &str, error: String) {
++        let mut error = redact_token(&error, token);
++        if error.len() > MAX_STATUS_ERROR_LEN {
++            let mut end = MAX_STATUS_ERROR_LEN;
++            while !error.is_char_boundary(end) {
++                end -= 1;
++            }
++            error.truncate(end);
++            error.push_str("...");
++        }
++        self.update(|status| status.last_error = Some(error));
++    }
++
++    fn set_transport(&self, secure: bool, encrypted: bool) {
++        self.update(|status| {
++            status.secure = secure;
++            status.encrypted = encrypted;
++        });
++    }
++
++    /// Connection ended. Keep an earlier, more specific error (e.g. a heartbeat
++    /// rejection); otherwise record the loss.
++    fn session_ended(&self) {
++        self.update(|status| {
++            status.secure = false;
++            status.encrypted = false;
++            if status.last_error.is_none() {
++                status.last_error = Some("connection to config server closed".to_owned());
++            }
++        });
++    }
++
++    fn heartbeat_ok(&self) {
++        let now = chrono::Utc::now().timestamp_millis();
++        self.update(|status| {
++            status.last_heartbeat_ok_ms = Some(now);
++            status.last_error = None;
++        });
++    }
++}
++
+ pub struct WebClientConfig {
+     pub token: String,
+     pub machine_id: uuid::Uuid,
+@@ -208,6 +292,7 @@ where
+ struct WebClientController {
+     config: WebClientConfig,
+     backend: Arc<dyn WebClientBackend>,
++    status: WebClientStatusCell,
+ }
+ 
+ /// Portable config-server client. Hosts only supply identity and adapters.
+@@ -263,7 +348,11 @@ impl<F> WebClient<F> {
+         backend: Arc<dyn WebClientBackend>,
+         manager_guard: Option<DaemonGuard>,
+     ) -> Self {
+-        let controller = Arc::new(WebClientController { config, backend });
++        let controller = Arc::new(WebClientController {
++            config,
++            backend,
++            status: WebClientStatusCell::default(),
++        });
+         let connected = Arc::new(AtomicBool::new(false));
+         let tasks = AbortOnDropHandle::new(tokio::spawn(web_client_routine(
+             controller.clone(),
+@@ -283,6 +372,16 @@ impl<F> WebClient<F> {
+     pub fn is_connected(&self) -> bool {
+         self.connected.load(Ordering::Acquire)
+     }
++
++    pub fn status(&self) -> WebClientStatus {
++        let mut status = self._controller.status.snapshot();
++        status.connected = self.is_connected();
++        if !status.connected {
++            status.secure = false;
++            status.encrypted = false;
++        }
++        status
++    }
+ }
+ 
+ async fn web_client_routine(
+@@ -295,12 +394,18 @@ async fn web_client_routine(
+             Ok(connection) => connection,
+             Err(error) => {
+                 let error = redact_token(&format!("{error:#}"), &controller.config.token);
++                controller
++                    .status
++                    .set_error(&controller.config.token, error.clone());
+                 tracing::warn!(%error, "failed to connect to config server; retrying");
+                 time::sleep(RETRY_INTERVAL).await;
+                 continue;
+             }
+         };
+ 
++        controller
++            .status
++            .set_transport(connector.is_verified_tls(connection.as_ref()), false);
+         connected.store(true, Ordering::Release);
+         tracing::info!(
+             remote = %redact_config_server_url(&connector.remote_url()),
+@@ -328,31 +433,47 @@ async fn web_client_routine(
+                 Err(error) => {
+                     connected.store(false, Ordering::Release);
+                     let error = redact_token(&format!("{error:#}"), &controller.config.token);
++                    controller
++                        .status
++                        .set_error(&controller.config.token, error.clone());
++                    controller.status.set_transport(false, false);
+                     tracing::warn!(%error, "failed to reconnect secure config-server tunnel");
+                     time::sleep(RETRY_INTERVAL).await;
+                     continue;
+                 }
+             };
++            let secure = connector.is_verified_tls(connection.as_ref());
+             let connection = match web_security::upgrade_client_tunnel(connection).await {
+                 Ok(connection) => connection,
+                 Err(error) => {
+                     connected.store(false, Ordering::Release);
+                     let error = redact_token(&format!("{error:#}"), &controller.config.token);
++                    controller.status.set_error(
++                        &controller.config.token,
++                        format!("config-server secure handshake failed: {error}"),
++                    );
++                    controller.status.set_transport(false, false);
+                     tracing::warn!(%error, "config-server secure handshake failed");
+                     time::sleep(RETRY_INTERVAL).await;
+                     continue;
+                 }
+             };
++            controller.status.set_transport(secure, true);
+             let mut session = WebClientSession::new(connection, controller.clone());
+             session.start_heartbeat().await;
+             session.wait().await;
+             connected.store(false, Ordering::Release);
++            controller.status.session_ended();
+             continue;
+         }
+ 
+         if support_encryption {
+             if controller.config.secure_mode {
+                 connected.store(false, Ordering::Release);
++                controller.status.set_error(
++                    "",
++                    "secure mode requires web secure-tunnel support in the local build".to_owned(),
++                );
+                 tracing::warn!("secure mode requires web secure-tunnel support in the local build");
+                 time::sleep(RETRY_INTERVAL).await;
+                 continue;
+@@ -363,6 +484,10 @@ async fn web_client_routine(
+         }
+         if controller.config.secure_mode {
+             connected.store(false, Ordering::Release);
++            controller.status.set_error(
++                "",
++                "secure mode requires config-server encryption support".to_owned(),
++            );
+             tracing::warn!("secure mode requires config-server encryption support");
+             time::sleep(RETRY_INTERVAL).await;
+             continue;
+@@ -371,6 +496,7 @@ async fn web_client_routine(
+         session.start_heartbeat().await;
+         session.wait().await;
+         connected.store(false, Ordering::Release);
++        controller.status.session_ended();
+     }
+ }
+ 
+@@ -447,9 +573,21 @@ impl WebClientSession {
+ 
+                 match client.heartbeat(BaseController::default(), request).await {
+                     Ok(response) => {
++                        controller.status.heartbeat_ok();
+                         tracing::debug!(?response, "config-server heartbeat response");
+                     }
+                     Err(error) => {
++                        // Server-side errors arrive as ExecutionError("<server message>").
++                        let message = match &error {
++                            easytier_proto::rpc_types::error::Error::ExecutionError(inner) => {
++                                format!("{inner:#}")
++                            }
++                            other => other.to_string(),
++                        };
++                        controller.status.set_error(
++                            &token,
++                            format!("config-server heartbeat failed: {message}"),
++                        );
+                         let error = redact_token(&format!("{error:?}"), &token);
+                         tracing::error!(%error, "config-server heartbeat failed");
+                         break;
+@@ -533,6 +671,201 @@ mod tests {
+         assert_eq!(connector.attempts.load(Ordering::Relaxed), 2);
+     }
+ 
++    const TEST_TOKEN: &str = "sup3r-secret-token";
++
++    /// Fake config server: legacy (no web-secure) RPC, heartbeat accepted or rejected.
++    #[derive(Clone)]
++    struct FakeConfigServer {
++        reject_with: Option<String>,
++    }
++
++    #[async_trait]
++    impl easytier_proto::web::WebServerService for FakeConfigServer {
++        type Controller = BaseController;
++
++        async fn heartbeat(
++            &self,
++            _: BaseController,
++            _: HeartbeatRequest,
++        ) -> easytier_proto::rpc_types::error::Result<easytier_proto::web::HeartbeatResponse>
++        {
++            match &self.reject_with {
++                Some(message) => Err(anyhow::anyhow!(message.clone()).into()),
++                None => Ok(easytier_proto::web::HeartbeatResponse {}),
++            }
++        }
++
++        async fn get_feature(
++            &self,
++            _: BaseController,
++            _: GetFeatureRequest,
++        ) -> easytier_proto::rpc_types::error::Result<GetFeatureResponse> {
++            Ok(GetFeatureResponse {
++                support_encryption: false,
++            })
++        }
++    }
++
++    struct FakeServerDialer {
++        reject_with: Option<String>,
++        servers: std::sync::Mutex<Vec<BidirectRpcManager>>,
++    }
++
++    #[async_trait]
++    impl TunnelDialer for FakeServerDialer {
++        async fn connect(&self) -> anyhow::Result<Box<dyn Tunnel>> {
++            let (client, server_side) = create_ring_tunnel_pair();
++            let server = BidirectRpcManager::new();
++            server.rpc_server().registry().register(
++                easytier_proto::web::WebServerServiceServer::new(FakeConfigServer {
++                    reject_with: self.reject_with.clone(),
++                }),
++                "",
++            );
++            server.run_with_tunnel(server_side);
++            self.servers.lock().unwrap().push(server);
++            Ok(client)
++        }
++
++        fn remote_url(&self) -> Url {
++            "ring://config-server".parse().unwrap()
++        }
++
++        fn is_verified_tls(&self, _tunnel: &dyn Tunnel) -> bool {
++            true
++        }
++    }
++
++    struct FailingDialer;
++
++    #[async_trait]
++    impl TunnelDialer for FailingDialer {
++        async fn connect(&self) -> anyhow::Result<Box<dyn Tunnel>> {
++            anyhow::bail!("TLS certificate verification failed for token {TEST_TOKEN}")
++        }
++
++        fn remote_url(&self) -> Url {
++            "wss://panel.example/ws".parse().unwrap()
++        }
++    }
++
++    struct NoInstancesBackend;
++
++    #[async_trait]
++    impl WebClientBackend for NoInstancesBackend {
++        fn register(&self, _registry: &ServiceRegistry) {}
++
++        async fn instance_ids(&self) -> anyhow::Result<Vec<uuid::Uuid>> {
++            Ok(Vec::new())
++        }
++    }
++
++    fn start_test_client<T: TunnelDialer + 'static>(dialer: T) -> WebClient<()> {
++        WebClient::<()>::start(
++            dialer,
++            WebClientConfig {
++                token: TEST_TOKEN.to_owned(),
++                machine_id: uuid::Uuid::new_v4(),
++                hostname: "test".to_owned(),
++                device_os: DeviceOsInfo::default(),
++                easytier_version: "test".to_owned(),
++                secure_mode: false,
++            },
++            Arc::new(NoInstancesBackend),
++            None,
++        )
++    }
++
++    async fn wait_for_status(
++        client: &WebClient<()>,
++        done: impl Fn(&WebClientStatus) -> bool,
++    ) -> WebClientStatus {
++        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
++        loop {
++            let status = client.status();
++            if done(&status) {
++                return status;
++            }
++            assert!(
++                std::time::Instant::now() < deadline,
++                "status did not settle: {status:?}"
++            );
++            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
++        }
++    }
++
++    #[tokio::test]
++    async fn status_reports_accepted_heartbeat() {
++        let before = chrono::Utc::now().timestamp_millis();
++        let client = start_test_client(FakeServerDialer {
++            reject_with: None,
++            servers: Default::default(),
++        });
++        let status = wait_for_status(&client, |s| s.last_heartbeat_ok_ms.is_some()).await;
++        assert!(status.connected);
++        assert!(status.secure, "dialer reported verified TLS");
++        assert!(!status.encrypted, "fake server has no web-secure support");
++        assert!(status.last_heartbeat_ok_ms.unwrap() >= before);
++        assert_eq!(status.last_error, None);
++    }
++
++    #[tokio::test]
++    async fn status_reports_heartbeat_rejection_without_token() {
++        let client = start_test_client(FakeServerDialer {
++            reject_with: Some(format!("unknown config-server token {TEST_TOKEN}")),
++            servers: Default::default(),
++        });
++        let status = wait_for_status(&client, |s| {
++            s.last_error
++                .as_deref()
++                .is_some_and(|e| e.contains("unknown config-server token"))
++        })
++        .await;
++        let error = status.last_error.unwrap();
++        assert!(
++            error.starts_with("config-server heartbeat failed: "),
++            "{error}"
++        );
++        assert!(!error.contains(TEST_TOKEN), "{error}");
++        assert!(error.contains(REDACTED), "{error}");
++        assert_eq!(status.last_heartbeat_ok_ms, None);
++    }
++
++    #[tokio::test]
++    async fn status_reports_dial_errors_without_token() {
++        let client = start_test_client(FailingDialer);
++        let status = wait_for_status(&client, |s| s.last_error.is_some()).await;
++        let error = status.last_error.unwrap();
++        assert!(
++            error.contains("TLS certificate verification failed"),
++            "{error}"
++        );
++        assert!(!error.contains(TEST_TOKEN), "{error}");
++        assert!(!status.connected && !status.secure && !status.encrypted);
++    }
++
++    #[test]
++    fn status_error_is_truncated_and_kept_until_a_heartbeat() {
++        let cell = WebClientStatusCell::default();
++        cell.set_error("", "x".repeat(4 * MAX_STATUS_ERROR_LEN));
++        assert!(cell.snapshot().last_error.unwrap().len() <= MAX_STATUS_ERROR_LEN + 3);
++
++        cell.set_error("", "device is blocked".to_owned());
++        cell.session_ended();
++        assert_eq!(
++            cell.snapshot().last_error.as_deref(),
++            Some("device is blocked")
++        );
++
++        cell.heartbeat_ok();
++        assert_eq!(cell.snapshot().last_error, None);
++        cell.session_ended();
++        assert_eq!(
++            cell.snapshot().last_error.as_deref(),
++            Some("connection to config server closed")
++        );
++    }
++
+     #[test]
+     fn endpoint_normalizes_non_websocket_paths() {
+         let endpoint =
+diff --git a/easytier-core/src/management/mod.rs b/easytier-core/src/management/mod.rs
+index 4f929613..cf1cccc9 100644
+--- a/easytier-core/src/management/mod.rs
++++ b/easytier-core/src/management/mod.rs
+@@ -36,7 +36,7 @@ pub use full::remote_client;
+ pub use full::{
+     ConfigFileStorage, ConfigPatchPersistence, ConfigServerEndpoint, InstanceMutationHooks,
+     InstanceMutationResult, ProcessManagement, ProcessManagementRpc, REDACTED,
+-    UnsupportedConfigFileStorage, WebClient, WebClientConfig, apply_config_patch,
++    UnsupportedConfigFileStorage, WebClient, WebClientConfig, WebClientStatus, apply_config_patch,
+     config_source_from_rpc, config_source_to_rpc, network_instance_running_info,
+     redact_config_server_url, redact_token,
+ };
+diff --git a/easytier/src/web_client/mod.rs b/easytier/src/web_client/mod.rs
+index d3cf6882..389a3d3a 100644
+--- a/easytier/src/web_client/mod.rs
++++ b/easytier/src/web_client/mod.rs
+@@ -30,6 +30,7 @@ use crate::{
+ };
+ 
+ pub use easytier_core::management::InstanceMutationHooks as WebClientHooks;
++pub use easytier_core::management::WebClientStatus;
+ 
+ pub struct WebClient {
+     inner: easytier_core::management::WebClient<NativeInstanceFactory>,
+@@ -81,6 +82,11 @@ impl WebClient {
+     pub fn is_connected(&self) -> bool {
+         self.inner.is_connected()
+     }
++
++    /// Connection, TLS, encryption, heartbeat and last-error state (token-free).
++    pub fn status(&self) -> WebClientStatus {
++        self.inner.status()
++    }
+ }
+ 
+ #[cfg(feature = "management")]
+@@ -150,6 +156,15 @@ impl TunnelDialer for ConfigServerConnector {
+     fn remote_url(&self) -> Url {
+         self.endpoint.connect_url().clone()
+     }
++
++    /// The config-server protocol upgrader verifies every `wss://` connection
++    /// (patch 0002), so a tunnel whose final transport is wss is verified TLS. The
++    /// tunnel type is `wss`, or e.g. `https-wss` after HTTPS discovery.
++    fn is_verified_tls(&self, tunnel: &dyn Tunnel) -> bool {
++        tunnel
++            .info()
++            .is_some_and(|info| info.tunnel_type.rsplit('-').next() == Some("wss"))
++    }
+ }
+ 
+ pub fn parse_config_server_endpoint(input: &str) -> anyhow::Result<ConfigServerEndpoint> {
+@@ -292,6 +307,7 @@ mod tests {
+         let (port, server) = spawn_ws_listener("ws").await;
+         let connector = config_server_connector(&format!("ws://127.0.0.1:{port}/ws/sup3r-secret"));
+         let tunnel = connector.connect().await.unwrap();
++        assert!(!connector.is_verified_tls(tunnel.as_ref()), "plain ws");
+         let debug = format!("{tunnel:?}");
+         assert!(!debug.contains("sup3r-secret"), "{debug}");
+         assert!(debug.contains("<redacted>"), "{debug}");
