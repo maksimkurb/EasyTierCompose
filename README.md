@@ -26,11 +26,18 @@ management, network orchestration and two ways of attaching the virtual network 
   from the editor. A failed refresh is silent: the saved configuration is used.
 - **Web-managed profiles (config server)** — *Profiles → Connect to config server* creates a profile for an
   EasyTier-web dashboard. The core's own config-server client connects, heartbeats and applies the network
-  configuration the dashboard delivers; the app only drives its lifecycle and attaches the TUN. Every received
-  configuration is cached on the device, so the last one keeps working when the server is unreachable (the core
-  keeps retrying while the profile is connected). The dashboard shows the server state, whether the running
-  configuration is live or cached, and the last sync time. Root TUN mode is not available for these profiles
-  (the client runs in the app process); use VPN Service or No TUN.
+  configuration the dashboard delivers; the app only drives its lifecycle and attaches the TUN. Connect shows
+  each step under the status card (connecting to the config server and downloading the configuration, waiting
+  for the configuration or for approval, applying it, creating the VPN); tapping the card again cancels at once.
+  Every received configuration is cached on the device, and a running configuration is re-read every 30 seconds
+  so server-side changes reach the cache too. When the server is unreachable or refuses the device for about
+  12 seconds (40 seconds when it accepts the device but has not sent a configuration yet), the cached
+  configuration is started; a configuration that arrives later replaces it. Without a cache the app keeps
+  waiting (e.g. for an administrator's approval) until you disconnect. The dashboard shows the server state —
+  including a rejected TLS certificate, a rejected token or invite and a blocked device, with the server's
+  message — whether the running configuration is live or cached, and the last sync time. A network deleted by
+  the server turns the VPN off until the server sends a new one. Root TUN mode is not available for these
+  profiles (the client runs in the app process); use VPN Service or No TUN.
 - **Magic DNS** — EasyTier's built-in DNS (`100.100.100.101`) in both TUN modes; `ROOT_TUN` additionally switches the system DNS through the root shell
 - **Peers screen** — runtime peers with virtual IP, latency, tunnel protocol, packet loss, NAT type and cost (direct / relay)
 - **Global overrides** — TUN device name, `no_tun` and SOCKS5 (port and listen address) shared by all profiles
@@ -172,7 +179,8 @@ Publishing (CI, signing keys, F-Droid repository): [docs/RELEASING.md](docs/RELE
   handling of its own. (Traffic to the network's peers and to STUN servers is described below.)
 - The last configuration received from a config server is cached in the app's private storage and replayed
   locally when the server is unreachable. Like any profile it may contain network secrets; it is never logged,
-  and only the server host (never the token or the configuration body) is written to the app log.
+  and only the server host (never the token or the configuration body) is written to the app log. The profiles
+  and the global settings are excluded from Android backups and device-to-device transfer.
 - The EasyTier core is a VPN: it talks to the peers you configure. In addition, to detect the NAT type and its public
   address (needed for NAT traversal / hole punching) it contacts **public STUN servers** by default, which see your public
   IP address and the UDP/TCP port used:
