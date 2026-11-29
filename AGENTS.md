@@ -110,7 +110,10 @@ Verified against `EasyTier-Core` @ `81487c3`:
   callback are rejected by the FFI).
 * Events are JSON: `{"event":"run_network_instance"|"delete_network_instance","success":true,"instance_id":"…",
   "instance_name":"…","network_name":"…"}`. `instance_name` is the config's `network_name` (`NetworkConfig::gen_config`
-  calls `set_inst_name(network_name)`), not the app profile id.
+  calls `set_inst_name(network_name)`), not the app profile id. A server *replacing* a config (EasyPlane does this for
+  every change: `RunNetworkInstance` with `overwrite=true` and the same deterministic `instance_id`) deletes and re-runs
+  the instance inside the core and emits **only** `run_network_instance`; `delete_network_instance` comes only from
+  `DeleteNetworkInstance` (device blocked/removed, network deleted).
 * The delivered configuration can be read back with the generic JSON-RPC bridge: service
   `api.config.ConfigRpcService`, method `get_config`, payload
   `{"instance":{"instance_selector":{"name":"<instance_name>"}}}` → `toml_config`. `collectNetworkInfos` only
@@ -123,27 +126,62 @@ Verified against `EasyTier-Core` @ `81487c3`:
 ### What the app adds (and nothing more)
 
 * `core/WebManagedConfig.kt` — pure logic: endpoint validation mirroring the core parser, event parsing, the
-  `GetConfig` payload/response helpers, "is this config replayable", the live-vs-cached-vs-unavailable decision,
-  the cache update rule (failed syncs never touch the cache) and the cached-profile replay. All unit-tested.
-* `core/WebConfigServerBridge.kt` — the only JNI touch points (`start`/`stop`/`isConnected`/`configToml`/`retainOnly`).
-* `core/EasyTierRuntimeCoordinator.kt` — a per-connection `WebSession` that consumes the callback events through a
-  channel (never touching JNI on the callback thread), caches every applied config through
-  `ProfileRepository.saveWebCache` (cache fields only; other edits are preserved), and drives the session:
-  1. Connect waits up to `WEB_FIRST_CONFIG_TIMEOUT_MILLIS = 12s` for the first applied config. Live → attach the TUN
-     to the core-managed instance and poll `collectNetworkInfos(instance_name)`.
-  2. Otherwise the cached TOML is replayed as an ordinary local instance (`replayWebConfig`: imported from the
-     cached TOML, `id = profile.id`, the profile's TUN mode and hostname, global overrides applied; fidelity is
-     bounded by `TomlProfileImporter`/`TomlConfigBuilder`, so fields the app model does not carry, e.g.
-     `peer_public_key`, `netns` or `source`, are not round-tripped). The client is
-     **kept running**: the core retries in the background, and when it eventually delivers a config the session is
-     promoted to live (`vpn.startManaged` reattaches the TUN, then `retainNetworkInstance(arrayOf(primary))` drops the
-     cached instance). No WorkManager, timers or extra services.
-  3. No cache and no config → `error_web_no_cache`.
-* `RuntimeStatus.web: WebSessionStatus` carries the server state (from `isConfigServerClientConnected`, sampled when
-  a status is published), the origin (`LIVE`/`CACHED`) and the last sync time; the dashboard renders it and a
-  non-blocking "using cached configuration from …" notice.
+  `GetConfig` payload/response helpers, "is this config replayable", the cache update rule (failed syncs never touch
+  the cache) and the cached-profile replay. All unit-tested.
+* `core/WebSessionPolicy.kt` — pure decisions, unit-tested (`WebSessionPolicyTest`):
+  * `parseConfigServerClientStatus` + `classifyConfigServerHealth`: `configServerClientStatus()` (patch 0003) →
+    `WebServerState` (`CONNECTING`, `CONNECTED` = transport up without an accepted heartbeat, `REGISTERED` =
+    heartbeat accepted within 15 s, `DISCONNECTED`, `TLS_REJECTED` (also a refused https-discovery downgrade),
+    `TOKEN_REJECTED` (unknown token / invite expired, exhausted, revoked), `DEVICE_BLOCKED`, `REJECTED`,
+    `CLIENT_FAILED`) plus the message, with the token scrubbed once more. A null status (old native lib) falls back
+    to `isConfigServerClientConnected()` (`detailed = false`, treated as registered for the wait policy).
+  * `webWaitDecision` (`WebSessionTiming`): no usable cache → keep waiting forever (client running, e.g. pending
+    approval); heartbeats accepted → cache after 40 s (EasyPlane pushes approved devices from its 15 s reconcile);
+    anything else → cache after 12 s. `webWaitingStage`, `webSyncWaitDecision`, `webServerProblemMessage`.
+  * `WebInstanceTracker`: the tunneled ("primary") instance is keyed by `instance_id` (name only as fallback), so a
+    rename keeps it; after the primary was removed the next applied instance becomes primary; other ids are
+    "extra networks".
+  * `preserveNewerWebCache`: `ProfileRepository.save` keeps a stored cache newer than the saved profile's (same URL),
+    so saving an editor draft never rolls back a cache written meanwhile.
+* `core/WebManagedSession.kt` — `WebManagedSession`, the per-Connect driver, one coroutine consuming the callback
+  events (channel; never JNI on the callback thread) and its own ticks, so transitions are sequential (no
+  "config arrived while the cache was starting" race). All outside effects go through `WebSessionPorts`
+  (coordinator: JNI, `VpnTunTransport`, cache; tests: fakes, `WebManagedSessionTest` on virtual time). Phases:
+  * WAITING: classify the status each second, publish the stage (`CONNECTING_TO_SERVER`, `WAITING_FOR_CONFIG`,
+    `WAITING_FOR_APPROVAL`), ask `webWaitDecision`. An unusable cache counts as no cache (error shown, keep waiting).
+  * CACHED: the cached TOML runs as an ordinary local instance (`replayWebConfig`: `id = profile.id`, the profile's
+    TUN mode and hostname, global overrides; fields the app model does not carry, e.g. `peer_public_key`, `netns` or
+    `source`, are not round-tripped). The client keeps running.
+  * LIVE: on every primary `run_network_instance` the TOML is read through `GetConfig` (one retry after 1 s). Even
+    when it cannot be read the primary and `configVersion` move on and the TUN is re-attached
+    (`vpn.startManaged`); only the cache write is skipped. The exit detector gets a 20 s grace
+    (`CoreExitDetector.startGrace`) because a replacement shows the new instance as not running. A cached fallback
+    instance is dropped (`retainOnly(primary + extras)`) as soon as the live one reports running. Every 30 s the
+    live TOML is re-read and re-cached when it changed (servers may patch in place).
+  * LOST: the live instance vanished after the grace without a delete event: the TUN is closed (Android VPN off),
+    stage `NETWORK_RESTARTING`, the client is **not** stopped; the instance coming back (or a new apply) resumes.
+  * REMOVED: `delete_network_instance` for the primary: TUN closed, "removed by the server" shown, the cache is not
+    started; the next applied instance becomes primary.
+  The driver only ends by itself when the client cannot start and there is no cache, or the cached instance dies.
+  `captureOnStop()` caches the live TOML before the client stops. `runWebConfigSync` is the editor's "Sync now" with
+  the same deadlines and reasons.
+* `core/WebConfigServerBridge.kt` — the only JNI touch points (`start`/`stop`/`isConnected`/`status`/`configToml`/`retainOnly`).
+* `core/EasyTierRuntimeCoordinator.kt` — `start()` publishes STARTING with a `ConnectionStage` immediately (before
+  the link auto-refresh), then runs the start as a job in its IO scope; `stop()` cancels that job instead of
+  waiting on the mutex, publishes STOPPING at once and tears down in its scope. Start, stop, attach and sync bodies
+  never run on the caller's (Main) dispatcher; only the VPN consent dialog is launched on Main
+  (`VpnTunTransport.requestPermission`). A web-managed start asks for VPN consent, then launches the driver as
+  `webJob`; `stopLocked` drops the driver (late publishes ignored), cancels it, captures the cache, stops the client,
+  the local instances and the VPN.
+* `RuntimeStatus.stage: ConnectionStage` (shown as the status card subtitle while STARTING; `USING_CACHED` while
+  RUNNING from the cache) and `RuntimeStatus.web: WebSessionStatus` (server state + message, origin `LIVE`/`CACHED`,
+  last sync, extra networks, `primaryRemoved`). The dashboard shows a notice for refusals (TLS, token, blocked) and
+  removals, the server's message as a "Details" row, and the server as "Not connected" while no session runs.
 * `ProfileRepository.machineId()` — a random UUID per install, persisted in the profiles DataStore and kept across a
   reset; it is the `machine_id` the server uses to recognise the device.
+* Backups: both DataStores (`easytier_profiles`, and `easytier_global_settings`, whose overrides can carry a network
+  secret, a secure-mode private key, peers and the WireGuard portal) are excluded from cloud backup and device
+  transfer (`res/xml/*rules.xml`, `BackupRulesTest`).
 
 ### Limitations
 
@@ -151,18 +189,18 @@ Verified against `EasyTier-Core` @ `81487c3`:
   config-server client runs in the app process and cannot manage instances inside the libsu root daemon. VPN Service
   and No TUN work.
 * One server can deliver several networks; the app tunnels the **first applied instance only** and shows a notice for
-  the others. Promotion keeps only that instance (`retainNetworkInstance`), so extra managed instances may be
-  restarted by the server later.
+  the others.
 * A `no_tun = true` flag inside a server-delivered config is not re-interpreted by the app: the profile's TUN mode
   decides whether a `VpnService` is established, while the core would leave the attached fd unused. Keep `no_tun`
   off for configs used by this app.
-* The instance name the server assigns is used for `setTunFd`/`collectNetworkInfos`; a delivered config without a
-  usable `[network_identity].network_name` cannot be imported, so it is neither cached nor tunneled (the client
-  still runs and the session stays on the previous cache).
-* No live server was available while developing this: the event/RPC shapes above come from the pinned core sources,
-  and only the pure logic (URL rules, event parsing, cache policy, replay, JSON compatibility) is covered by tests.
-  The end-to-end path (start client → event → `GetConfig` → TUN attach → promotion) has **not** been exercised on a
-  device against a real EasyTier-web server.
+* The instance name the server assigns is used for `setTunFd`/`collectNetworkInfos`. A delivered config whose TOML
+  cannot be imported is tunneled but not cached.
+* A refused device (TLS, token, blocked) still falls back to its cache after 12 s; the refusal is shown. Whether a
+  blocked device should purge its cache is an open product question.
+* "Sync now" holds the coordinator lock for up to 40 s; a Connect pressed meanwhile shows its first stage and waits.
+* No live server was available while developing this: the event/RPC shapes come from the pinned core sources and
+  patches. Session behaviour is covered by `WebManagedSessionTest` with a fake bridge; the end-to-end path (start
+  client → event → `GetConfig` → TUN attach → promotion) has **not** been exercised on a device against a real server.
 
 ## Localization
 
@@ -191,26 +229,32 @@ When adding a language update `locales_config.xml` and `androidResources.localeF
 
 * [EasyTierRuntimeCoordinator.kt](app/src/main/java/cc/ptoe/easytier/compose/core/EasyTierRuntimeCoordinator.kt) —
   运行时编排器。`SupervisorJob + Dispatchers.IO` 协程域，`Mutex` 串行化 start/stop，持有
-  `VpnTunTransport` 与 `RootTunTransport`。`start(profile, globalSettings)` 是**唯一的启动入口**（ViewModel 的
-  Connect 与 `BootCompletedReceiver` 都走这里）：先在 mutex 之外调用 `autoRefreshBeforeStart`（必要时重新读取
+  `VpnTunTransport` 与 `RootTunTransport`。所有 start/stop/attach/sync 主体都在该 IO 域内执行（阻塞 JNI，绝不在
+  调用方的 Main 线程上）；只有 VPN 授权对话框在 Main 上弹出。`start(profile, globalSettings)` 是**唯一的启动入口**（ViewModel 的
+  Connect 与 `BootCompletedReceiver` 都走这里）：调用时立即发布带 `ConnectionStage` 的 STARTING 状态，启动过程作为
+  可取消的 job 运行，`stop()` 直接取消该 job（不再等待 mutex 中的长时间等待），立即发布 STOPPING。随后在 mutex 之外调用 `autoRefreshBeforeStart`（必要时重新读取
   URL 来源并落盘，失败静默回退到已存配置），再用 `withDeviceHostnameIfBlank` 从 Android 设备名补全 hostname，
   经 `ProfileValidator` + `TomlConfigBuilder` 生成 TOML，按 `tunMode` 分派到 VPN / Root 实现；轮询 `collectNetworkInfos` 解析虚拟
   IPv4、`proxy_cidrs` 远端路由、hostname、NAT 类型与 `peer_route_pairs` Peer 列表（VPN\_SERVICE 直接在
   app 进程轮询；ROOT\_TUN 通过 AIDL 收集 `RootTunTransport.status` flow）。
 
-  **Web-managed（配置服务器）会话**走单独分支 `startWebManagedLocked`：`WebSession` 保存一次连接的状态
-  （主实例名、已应用 TOML、缓存时间、是否使用缓存、额外网络数），事件经 `Channel` 从 Rust 回调线程转交协程；
-  `WebConfigServerBridge` 封装 JNI。首个配置等待上限 12s：收到则把 TUN 挂到核心托管的实例并按
-  `instance_name` 轮询；否则回放缓存 TOML 作为普通本地实例，同时保留客户端在后台重连，稍后收到配置时
-  `promoteWebSession` 切换为 live 并删除缓存实例。详见英文段落 *Config-server (web-managed) mode*。
+  **Web-managed（配置服务器）会话**走单独分支 `startWebManagedLocked`：取得 VPN 授权后启动
+  `WebManagedSession`（`core/WebManagedSession.kt`，单协程驱动，事件经 `Channel` 从 Rust 回调线程转交）。等待策略
+  见 `core/WebSessionPolicy.kt`：服务器未注册/不可达/拒绝时约 12 s 后回放缓存，已接受心跳时 40 s 后回放缓存，
+  无缓存时一直等待（客户端保持运行）。晚到的配置总会替换缓存会话。详见英文段落 *Config-server (web-managed) mode*。
 
 * [WebManagedConfig.kt](app/src/main/java/cc/ptoe/easytier/compose/core/WebManagedConfig.kt) — 纯函数：
   配置服务器 URL 校验（复刻核心 `ConfigServerEndpoint::parse` 语义）、事件 JSON 解析、
-  `ConfigRpcService/GetConfig` payload/响应、缓存可用性判断、live/cached/unavailable 决策、
+  `ConfigRpcService/GetConfig` payload/响应、缓存可用性判断、
   「失败不覆盖缓存」规则与缓存回放（`replayWebConfig`）。全部由单元测试覆盖。
 
+* [WebSessionPolicy.kt](app/src/main/java/cc/ptoe/easytier/compose/core/WebSessionPolicy.kt) /
+  [WebManagedSession.kt](app/src/main/java/cc/ptoe/easytier/compose/core/WebManagedSession.kt) — 配置服务器会话的
+  纯决策（状态分类、等待策略、阶段、按 `instance_id` 跟踪主实例、编辑器保存不覆盖更新的缓存）与会话驱动；
+  `WebManagedSessionTest` 用假 bridge 在虚拟时间上覆盖。
+
 * [WebConfigServerBridge.kt](app/src/main/java/cc/ptoe/easytier/compose/core/WebConfigServerBridge.kt) —
-  `WebConfigServerBridge` 接口 + `JniWebConfigServerBridge`：start/stop/isConnected/configToml/retainOnly，
+  `WebConfigServerBridge` 接口 + `JniWebConfigServerBridge`：start/stop/isConnected/status/configToml/retainOnly，
   是此功能唯一的 JNI 触点。
 
 * [ProfileValidator.kt](app/src/main/java/cc/ptoe/easytier/compose/core/ProfileValidator.kt) —
@@ -394,8 +438,9 @@ When adding a language update `locales_config.xml` and `androidResources.localeF
 * `ui/screens/` — 各 `Destination` 屏幕（`internal` Composable）：
 
   * [DashboardScreen.kt](app/src/main/java/cc/ptoe/easytier/compose/ui/screens/DashboardScreen.kt) —
-    `DashboardScreen` + `StatusCard` + `StatusDetailsGroup`（网络名 / 虚拟 IP / hostname / NAT
-    类型 / 状态）+ `ErrorBanner`。
+    `DashboardScreen` + `StatusCard`（连接中显示当前 `ConnectionStage`，点击即取消）+ `StatusDetailsGroup`（网络名 / 虚拟 IP / hostname / NAT
+    类型 / 状态）+ `ErrorBanner`。详情行使用共享的 `ui/components/DetailRow.kt`：标签保留自身宽度（至少 40%），
+    长值自动换行（`splitDetailRowWidths`，`DetailRowWidthsTest`）。
 
   * [ProfilesScreen.kt](app/src/main/java/cc/ptoe/easytier/compose/ui/screens/ProfilesScreen.kt) —
     profile 列表 + 删除确认对话框 + 导出（`CreateDocument` 写
@@ -418,8 +463,9 @@ When adding a language update `locales_config.xml` and `androidResources.localeF
     （网络名 / 虚拟 IP 或 DHCP）；修改 URL 会清空草稿里的缓存（不同服务器的配置不可混用）。其余分区全部隐藏。
 
   * [DashboardScreen.kt](app/src/main/java/cc/ptoe/easytier/compose/ui/screens/DashboardScreen.kt) —
-    状态卡 / 详情 / WireGuard portal 卡；web-managed 额外显示 `WebConfigStatusGroup`（服务器状态、live/cached、
-    上次同步）与使用缓存时的非阻塞提示 `CachedConfigNotice`，多网络时显示 `web_extra_networks` 复数提示。
+    状态卡 / 详情 / WireGuard portal 卡；web-managed 额外显示 `WebConfigStatusGroup`（服务器状态与服务器消息、live/cached、
+    上次同步；未连接时显示「未连接」而非「重试中」）、拒绝/删除提示 `WebNotice`（TLS 证书被拒、令牌被拒、设备被封禁、
+    网络被服务器删除）与使用缓存时的非阻塞提示 `CachedConfigNotice`，多网络时显示 `web_extra_networks` 复数提示。
 
   * [SettingsScreen.kt](app/src/main/java/cc/ptoe/easytier/compose/ui/screens/SettingsScreen.kt) —
     TUN 模式切换（web-managed 不提供 Root 选项）、**Global overrides**（TUN 设备名 / `no_tun` / Start on boot）、
@@ -516,8 +562,8 @@ VpnService/其他代理的 TUN 劫持；VPN\_SERVICE 侧的 No TUN 仍在 app �
 * **不自动连接**：`MainActivity.onResume()` 有意留空，连接必须由用户显式触发。
 
 * **Web-managed（配置服务器）模式**：`ProfileKind.WEB_MANAGED` 的 profile 由核心的 config-server
-  客户端（`startConfigServerClient`）连接并下发配置，应用不实现第二套同步/重连逻辑。应用只做：等待首个
-  `run_network_instance` 事件（12s）、用 `api.config.ConfigRpcService/GetConfig` 读取 TOML 并缓存
+  客户端（`startConfigServerClient`）连接并下发配置，应用不实现第二套同步/重连逻辑。应用只做：按等待策略等待
+  `run_network_instance` 事件（12 s / 40 s，无缓存时一直等待）、用 `api.config.ConfigRpcService/GetConfig` 读取 TOML 并缓存
   （`ProfileRepository.saveWebCache`，失败绝不清空/覆盖缓存）、把 TUN 挂到核心托管实例（`setTunFd` +
   `collectNetworkInfos(instance_name)`）、服务器不可达时回放缓存为普通本地实例、稍后收到配置时升级为 live。
   **Root 模式被拒绝**（客户端在 app 进程，无法管理 root daemon 内的实例）；单服务器多网络只隧道第一个实例，

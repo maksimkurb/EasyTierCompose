@@ -1,6 +1,7 @@
 package cc.ptoe.easytier.compose.transport.vpn
 
 import android.content.Context
+import android.content.Intent
 import android.net.VpnService
 import android.os.Handler
 import android.os.Looper
@@ -20,6 +21,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** Something the system or the VPN service did to a running VPN session. */
@@ -110,7 +113,7 @@ class VpnTunTransport(
             // context (e.g. boot) the no-op requester returns false and we surface
             // an ERROR — the user must open the app once to grant permission.
             mutableStatus.value = RuntimeStatus(RuntimeState.STARTING, profile.id, profile.tunMode, null, null, null)
-            val granted = permissionRequester.request(prepared)
+            val granted = requestPermission(prepared)
             if (!granted) {
                 return RuntimeStatus(RuntimeState.ERROR, profile.id, profile.tunMode, null, null, context.getString(R.string.error_vpn_permission_denied))
                     .also { running = false; mutableStatus.value = it }
@@ -153,7 +156,7 @@ class VpnTunTransport(
     suspend fun preparePermission(profile: EasyTierProfile): RuntimeStatus? {
         val prepared = VpnService.prepare(context) ?: return null
         mutableStatus.value = RuntimeStatus(RuntimeState.STARTING, profile.id, profile.tunMode, null, null, null)
-        if (permissionRequester.request(prepared)) return null
+        if (requestPermission(prepared)) return null
         running = false
         return RuntimeStatus(
             RuntimeState.ERROR,
@@ -277,6 +280,10 @@ class VpnTunTransport(
             mainHandler.post { VpnSessions.service?.stopFromApp(stopThrough) }
         }
     }
+
+    /** The consent dialog is launched through an activity result launcher: always from Main. */
+    private suspend fun requestPermission(intent: Intent): Boolean =
+        withContext(Dispatchers.Main.immediate) { permissionRequester.request(intent) }
 
     private fun startPrepared(profile: EasyTierProfile, ipv4Cidr: String?): RuntimeStatus {
         if (ipv4Cidr == null) return RuntimeStatus(RuntimeState.STARTING, profile.id, profile.tunMode, null, null, null)

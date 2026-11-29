@@ -129,7 +129,11 @@ internal sealed interface ConfigServerEvent {
         val networkName: String,
     ) : ConfigServerEvent
 
-    /** The server removed the instance (also emitted before a config update). */
+    /**
+     * The server deleted the instance (DeleteNetworkInstance: device blocked or
+     * removed, network deleted). A config *replacement* is delete + run under the
+     * same id inside the core and emits only [Applied].
+     */
     data class Removed(
         val instanceId: String,
         val instanceName: String,
@@ -223,42 +227,14 @@ internal fun webProfileAfterSync(
 ): EasyTierProfile =
     if (appliedToml.isNullOrBlank()) profile else profile.copy(cachedToml = appliedToml, cachedAt = syncedAt)
 
-// --- Live vs cached start decision -----------------------------------------
-
-internal sealed interface WebStartSource {
-    /** The server delivered a configuration; [instanceName] is the core's instance. */
-    data class Live(val instanceName: String, val toml: String) : WebStartSource
-
-    /** Start the cached configuration as an ordinary local instance. */
-    data class Cached(val toml: String, val cachedAt: Long?) : WebStartSource
-
-    /** The server delivered nothing and there is no cache to fall back to. */
-    data object Unavailable : WebStartSource
-}
-
-/**
- * Decides what a web-managed Connect should start, given the outcome of the
- * bounded wait for the server's configuration.
- */
-internal fun webStartSource(
-    profile: EasyTierProfile,
-    appliedToml: String?,
-    instanceName: String?,
-): WebStartSource {
-    if (!appliedToml.isNullOrBlank() && !instanceName.isNullOrBlank()) {
-        return WebStartSource.Live(instanceName, appliedToml)
-    }
-    val cached = profile.cachedToml?.takeIf { it.isNotBlank() }
-    return if (cached != null) WebStartSource.Cached(cached, profile.cachedAt) else WebStartSource.Unavailable
-}
-
 // --- Cached configuration replay -------------------------------------------
 
 /** Outcome of the editor's one-shot config-server sync. */
 sealed interface WebSyncResult {
     data class Success(val toml: String, val instanceName: String, val syncedAt: Long) : WebSyncResult
 
-    data class Failure(@param:StringRes val messageRes: Int) : WebSyncResult
+    /** [detail] is the client's (token-free) error message, when there is one. */
+    data class Failure(@param:StringRes val messageRes: Int, val detail: String? = null) : WebSyncResult
 }
 
 internal sealed interface WebConfigReplay {

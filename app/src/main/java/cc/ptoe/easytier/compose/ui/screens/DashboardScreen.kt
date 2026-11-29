@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.text.format.DateUtils
+import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -58,6 +59,7 @@ import cc.ptoe.easytier.compose.core.configServerHost
 import cc.ptoe.easytier.compose.core.toV2rayShareLink
 import cc.ptoe.easytier.compose.core.webCachedSummary
 import cc.ptoe.easytier.compose.R
+import cc.ptoe.easytier.compose.data.ConnectionStage
 import cc.ptoe.easytier.compose.data.EasyTierProfile
 import cc.ptoe.easytier.compose.data.RuntimeState
 import cc.ptoe.easytier.compose.data.RuntimeStatus
@@ -67,6 +69,7 @@ import cc.ptoe.easytier.compose.data.WebSessionStatus
 import cc.ptoe.easytier.compose.data.WireGuardPortalInfo
 import cc.ptoe.easytier.compose.data.isWebManaged
 import cc.ptoe.easytier.compose.ui.EasyTierUiState
+import cc.ptoe.easytier.compose.ui.components.DetailRow
 import cc.ptoe.easytier.compose.ui.components.SettingsGroup
 import kotlinx.coroutines.delay
 
@@ -82,7 +85,10 @@ internal fun DashboardScreen(
 
     val cardClick: () -> Unit = when {
         profile == null -> onCreate
+        // Tapping while connecting cancels the attempt at once.
         active -> disconnect
+        // Already disconnecting: ignore taps until STOPPED.
+        state.runtime.state == RuntimeState.STOPPING -> ({})
         else -> connect
     }
 
@@ -124,18 +130,27 @@ internal fun DashboardScreen(
         }
 
         if (profile?.isWebManaged == true || state.runtime.web != null) {
+            val web = state.runtime.web.takeIf { active }
+            webProblemNotice(web)?.let { notice ->
+                item {
+                    WebNotice(
+                        text = stringResource(notice),
+                        warning = web?.primaryRemoved != true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
             item {
                 WebConfigStatusGroup(
-                    web = state.runtime.web,
+                    web = web,
                     profile = profile,
-                    active = active,
                 )
             }
-            val web = state.runtime.web
-            if (active && web?.origin == WebConfigOrigin.CACHED) {
+            if (web?.origin == WebConfigOrigin.CACHED) {
                 item {
                     CachedConfigNotice(
                         cachedAt = web.lastSyncedAt ?: profile?.cachedAt,
+                        serverState = web.serverState,
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
@@ -229,15 +244,29 @@ private fun StatusCard(
             Icons.Default.PowerSettingsNew,
         )
     }
+    val connecting = statusState == RuntimeState.STARTING
     val subtitleRes = when {
         !hasProfile -> R.string.dashboard_click_create_profile
+        connecting -> R.string.dashboard_click_cancel
         active -> R.string.dashboard_click_disconnect
+        statusState == RuntimeState.STOPPING -> R.string.status_stopping
         else -> R.string.dashboard_click_connect
     }
     val actionDescriptionRes = when {
         !hasProfile -> R.string.content_create_profile
+        connecting -> R.string.content_cancel_connect
         active -> R.string.content_disconnect
         else -> R.string.content_connect
+    }
+    // What the attempt is doing right now; a refusal by the server (e.g. a
+    // rejected TLS certificate) wins over the generic "connecting" step.
+    val refusal = runtime.web?.serverState?.takeIf { connecting && isWebRefusal(it) }
+    val runningStage = runtime.stage?.takeIf { statusState == RuntimeState.RUNNING }
+    val stageText = when {
+        refusal != null -> stringResource(webServerStateLabel(refusal))
+        connecting -> stringResource(runtime.stage?.let(::connectionStageLabel) ?: R.string.stage_preparing)
+        runningStage != null -> stringResource(connectionStageLabel(runningStage))
+        else -> null
     }
     val actionDescription = stringResource(actionDescriptionRes)
 
@@ -287,6 +316,13 @@ private fun StatusCard(
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
+                if (stageText != null) {
+                    Text(
+                        text = stageText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
                 Text(
                     text = stringResource(subtitleRes),
                     style = MaterialTheme.typography.bodySmall,
@@ -350,49 +386,27 @@ private fun StatusDetailRow(
     icon: ImageVector,
     title: String,
     value: String?,
-) {    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 20.dp, vertical = 16.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(16.dp),
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.size(24.dp),
-        )
-        Text(
-            text = title,
-            modifier = Modifier.weight(1f),
-            style = MaterialTheme.typography.bodyLarge,
-            color = MaterialTheme.colorScheme.onSurface,
-        )
-        Text(
-            text = value?.ifEmpty { null } ?: stringResource(R.string.value_unavailable),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
+) {
+    DetailRow(
+        icon = icon,
+        title = title,
+        value = value?.ifEmpty { null } ?: stringResource(R.string.value_unavailable),
+    )
 }
 
 /**
  * Config-server state of a web-managed profile: server connection, whether the
  * running configuration is live or cached, and the last successful sync time.
+ * [web] is null while no session runs: the server is then shown as not
+ * connected (never "retrying").
  */
 @Composable
 private fun WebConfigStatusGroup(
     web: WebSessionStatus?,
     profile: EasyTierProfile?,
-    active: Boolean,
 ) {
     val context = LocalContext.current
-    val serverText = when (web?.serverState) {
-        WebServerState.CONNECTED -> stringResource(R.string.web_server_connected)
-        WebServerState.CONNECTING -> stringResource(R.string.web_server_connecting)
-        WebServerState.DISCONNECTED, null -> stringResource(R.string.web_server_disconnected)
-    }
+    val serverText = stringResource(web?.serverState?.let(::webServerStateLabel) ?: R.string.web_server_idle)
     val originText = when {
         web?.origin == WebConfigOrigin.LIVE -> stringResource(R.string.web_origin_live)
         web?.origin == WebConfigOrigin.CACHED || profile?.cachedToml != null -> stringResource(R.string.web_origin_cached)
@@ -409,8 +423,16 @@ private fun WebConfigStatusGroup(
         StatusDetailRow(
             icon = Icons.Default.Refresh,
             title = stringResource(R.string.dashboard_web_server),
-            value = if (active) serverText else stringResource(R.string.web_server_disconnected),
+            value = serverText,
         )
+        web?.serverMessage?.let { message ->
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            StatusDetailRow(
+                icon = Icons.Default.Warning,
+                title = stringResource(R.string.dashboard_web_server_message),
+                value = message,
+            )
+        }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         StatusDetailRow(
             icon = Icons.Default.Info,
@@ -426,10 +448,19 @@ private fun WebConfigStatusGroup(
     }
 }
 
-/** Non-blocking notice shown while a cached configuration is in use. */
+/** Non-blocking notice shown while a cached configuration is in use; the wording follows the server state. */
 @Composable
-private fun CachedConfigNotice(cachedAt: Long?, modifier: Modifier = Modifier) {
+private fun CachedConfigNotice(cachedAt: Long?, serverState: WebServerState, modifier: Modifier = Modifier) {
     val context = LocalContext.current
+    val text = when {
+        cachedAt == null -> stringResource(R.string.web_cached_notice_unknown)
+        // The server answers but sent nothing yet (e.g. approval pending).
+        serverState == WebServerState.REGISTERED ->
+            stringResource(R.string.web_cached_notice_no_config, formatWebSyncTime(context, cachedAt))
+        // The reason is already shown in its own notice above.
+        isWebRefusal(serverState) -> stringResource(R.string.web_cached_notice_plain, formatWebSyncTime(context, cachedAt))
+        else -> stringResource(R.string.web_cached_notice, formatWebSyncTime(context, cachedAt))
+    }
     Surface(
         modifier = modifier,
         shape = AlertDialogDefaults.shape,
@@ -448,14 +479,88 @@ private fun CachedConfigNotice(cachedAt: Long?, modifier: Modifier = Modifier) {
                 modifier = Modifier.size(24.dp),
             )
             Text(
-                text = cachedAt?.let {
-                    stringResource(R.string.web_cached_notice, formatWebSyncTime(context, it))
-                } ?: stringResource(R.string.web_cached_notice_unknown),
+                text = text,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSecondaryContainer,
             )
         }
     }
+}
+
+/** A refusal (TLS, token, blocked) or a removal by the server, shown above the server details. */
+@Composable
+private fun WebNotice(text: String, warning: Boolean, modifier: Modifier = Modifier) {
+    val container = if (warning) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.secondaryContainer
+    val content = if (warning) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSecondaryContainer
+    Surface(
+        modifier = modifier,
+        shape = AlertDialogDefaults.shape,
+        color = container,
+        tonalElevation = AlertDialogDefaults.TonalElevation,
+    ) {
+        Row(
+            modifier = Modifier.padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Icon(
+                imageVector = if (warning) Icons.Default.Warning else Icons.Default.Info,
+                contentDescription = null,
+                tint = content,
+                modifier = Modifier.size(24.dp),
+            )
+            Text(text = text, style = MaterialTheme.typography.bodyMedium, color = content)
+        }
+    }
+}
+
+/** Notice for a running session whose server refused the device or removed its network, else null. */
+@StringRes
+internal fun webProblemNotice(web: WebSessionStatus?): Int? = when {
+    web == null -> null
+    web.primaryRemoved -> R.string.web_removed_notice
+    web.serverState == WebServerState.TLS_REJECTED -> R.string.web_problem_tls_notice
+    web.serverState == WebServerState.TOKEN_REJECTED -> R.string.web_problem_token_notice
+    web.serverState == WebServerState.DEVICE_BLOCKED -> R.string.web_problem_blocked_notice
+    web.serverState == WebServerState.REJECTED -> R.string.web_problem_rejected_notice
+    else -> null
+}
+
+internal fun isWebRefusal(state: WebServerState): Boolean = state in setOf(
+    WebServerState.TLS_REJECTED,
+    WebServerState.TOKEN_REJECTED,
+    WebServerState.DEVICE_BLOCKED,
+    WebServerState.REJECTED,
+)
+
+@StringRes
+internal fun webServerStateLabel(state: WebServerState): Int = when (state) {
+    WebServerState.CONNECTING -> R.string.web_server_connecting
+    WebServerState.CONNECTED -> R.string.web_server_transport_up
+    WebServerState.REGISTERED -> R.string.web_server_connected
+    WebServerState.DISCONNECTED -> R.string.web_server_disconnected
+    WebServerState.TLS_REJECTED -> R.string.web_server_tls_rejected
+    WebServerState.TOKEN_REJECTED -> R.string.web_server_token_rejected
+    WebServerState.DEVICE_BLOCKED -> R.string.web_server_blocked
+    WebServerState.REJECTED -> R.string.web_server_rejected
+    WebServerState.CLIENT_FAILED -> R.string.web_server_client_failed
+}
+
+@StringRes
+internal fun connectionStageLabel(stage: ConnectionStage): Int = when (stage) {
+    ConnectionStage.PREPARING -> R.string.stage_preparing
+    ConnectionStage.REFRESHING_FROM_LINK -> R.string.stage_refreshing_link
+    ConnectionStage.REQUESTING_VPN_PERMISSION -> R.string.stage_vpn_permission
+    ConnectionStage.STARTING_NETWORK -> R.string.stage_starting_network
+    ConnectionStage.CONNECTING_TO_SERVER -> R.string.stage_connecting_server
+    ConnectionStage.WAITING_FOR_CONFIG -> R.string.stage_waiting_config
+    ConnectionStage.WAITING_FOR_APPROVAL -> R.string.stage_waiting_approval
+    ConnectionStage.APPLYING_CONFIG -> R.string.stage_applying_config
+    ConnectionStage.STARTING_CACHED -> R.string.stage_starting_cached
+    ConnectionStage.CREATING_VPN -> R.string.stage_creating_vpn
+    ConnectionStage.NETWORK_RESTARTING -> R.string.stage_network_restarting
+    ConnectionStage.REMOVED_BY_SERVER -> R.string.stage_removed_by_server
+    ConnectionStage.USING_CACHED -> R.string.stage_using_cached
 }
 
 /** Localized date and time of a config-server sync (device locale/zone). */
