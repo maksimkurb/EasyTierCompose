@@ -80,8 +80,8 @@ registered in `app/build.gradle.kts`). Never commit a built `.so`; `app/src/main
   prebuilt `<dir>/<abi>/libeasytier_android_jni.so`, no Cargo; CI uses this with the output of `build-native.yml`);
   `-PrustPatches=<name>[,<name>]` (also apply optional `patches/<name>` to the core for this build and revert afterwards, see `patches/README.md`).
 * **Required core patches**: every build applies the patches listed in `patches/required.txt` first (0002 verified TLS + https
-  discovery guard + token redaction for the config-server connection). Never commit inside the submodule; change a patch
-  instead.
+  discovery guard + token redaction for the config-server connection; 0003 `configServerClientStatus()` JSON). Never commit
+  inside the submodule; change a patch instead.
 * **F-Droid / offline**: no committed binaries except `gradle/wrapper/gradle-wrapper.jar`. The Gradle build needs no network
   beyond what Cargo downloads (crates and git dependencies pinned by the core's `Cargo.lock`, `--locked`).
 * **JNI wrapper**: if native method signatures change in a new core version, also sync

@@ -28,6 +28,7 @@ restore the submodule with `git -C EasyTier-Core checkout -- .`.
 | Patch | Kind | Effect |
 |---|---|---|
 | `0002-config-server-verified-tls.patch` | required | Verified TLS for the config-server connection, https discovery downgrade guard, token kept out of logs. See below. |
+| `0003-config-server-client-status.patch` | required (applies on top of 0002) | `EasyTierJNI.configServerClientStatus()` status JSON. See below. |
 | `0001-no-default-stun-servers.patch` | optional | Empties the compiled-in default STUN server lists (UDP, TCP, IPv6). The core then contacts no STUN server unless the profile lists some. NAT traversal is degraded, see below. |
 
 ## 0002-config-server-verified-tls.patch
@@ -58,6 +59,35 @@ verification cannot be switched on for every connection. The patch:
   have the URL and token removed; `ConfigServerEndpoint`'s Debug output is redacted.
 
 No `Cargo.toml` / `Cargo.lock` change (the build uses `--locked`).
+
+## 0003-config-server-client-status.patch
+
+Adds `EasyTierJNI.configServerClientStatus(): String?` (Kotlin facade:
+`EasyTierJni.configServerClientStatus()`, which also returns null when the native
+library lacks the symbol). It returns `null` when no config-server client is
+running, otherwise:
+
+```json
+{
+  "connected": true,
+  "secure": true,
+  "encrypted": true,
+  "last_heartbeat_ok_ms": 1764500000000,
+  "last_error": null
+}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `connected` | bool | Transport to the server is up. Set as soon as a dial succeeds, before any heartbeat (same as `isConfigServerClientConnected()`). |
+| `secure` | bool | The current transport is TLS with a verified certificate chain and host name (a `wss://` target, possibly reached through `https://` discovery). `false` when not connected. |
+| `encrypted` | bool | The current RPC session uses the web-secure (Noise) channel. `false` on the legacy channel and when not connected. |
+| `last_heartbeat_ok_ms` | long or null | Unix epoch milliseconds of the last heartbeat the server accepted. Kept across reconnects. |
+| `last_error` | string or null | Last failure: dial error (DNS, TCP, `TLS certificate verification failed: ...`, refused https discovery downgrade), web-secure handshake failure, `config-server heartbeat failed: <server message>` (e.g. unknown token, device blocked, invite expired/exhausted/revoked), `connection to config server closed`. The token is removed; at most 512 bytes. Cleared by the next accepted heartbeat. |
+
+Typical readings: connected with no `last_heartbeat_ok_ms` and a `last_error` = the
+server rejects the device; connected with recent heartbeats and no config = pending
+approval; not connected with a TLS error = certificate rejected.
 
 ## 0001-no-default-stun-servers.patch: effect on NAT traversal
 

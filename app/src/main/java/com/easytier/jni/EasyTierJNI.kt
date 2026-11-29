@@ -50,6 +50,22 @@ object EasyTierJNI {
     /** Whether the config-server client is currently connected. */
     @JvmStatic external fun isConfigServerClientConnected(): Boolean
 
+    /**
+     * Status of the config-server client as a JSON object, or null when no client
+     * is running. Provided by patches/0003-config-server-client-status.patch:
+     *
+     * ```
+     * {
+     *   "connected": true,              // transport to the server is up
+     *   "secure": true,                 // that transport is TLS with a verified certificate and host name (wss)
+     *   "encrypted": true,              // the RPC session uses the web-secure (Noise) channel
+     *   "last_heartbeat_ok_ms": 1764500000000, // epoch ms of the last accepted heartbeat, or null
+     *   "last_error": null              // last failure, token removed, or null; cleared by an accepted heartbeat
+     * }
+     * ```
+     */
+    @JvmStatic external fun configServerClientStatus(): String?
+
     @JvmStatic external fun callJsonRpc(
         serviceName: String,
         methodName: String,

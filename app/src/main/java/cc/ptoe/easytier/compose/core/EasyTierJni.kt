@@ -30,6 +30,17 @@ object EasyTierJni {
     fun isConfigServerClientConnected(): Boolean = EasyTierJNI.isConfigServerClientConnected()
 
     /**
+     * Config-server client status JSON (see [EasyTierJNI.configServerClientStatus]), or null
+     * when no client is running. Also null for a native library built without
+     * patches/0003-config-server-client-status.patch (e.g. a foreign -PrustJniLibsDir).
+     */
+    fun configServerClientStatus(): String? = try {
+        EasyTierJNI.configServerClientStatus()
+    } catch (_: UnsatisfiedLinkError) {
+        null
+    }
+
+    /**
      * Calls an exposed EasyTier RPC method with protobuf JSON payloads. Used to
      * query instance-targeted read-only RPCs (e.g. VpnPortalRpc.GetVpnPortalInfo)
      * that collectNetworkInfos does not surface.

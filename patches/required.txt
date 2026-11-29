@@ -3,3 +3,4 @@
 # One file name from this directory per line, applied in this order and before any
 # optional -PrustPatches. See README.md. Removing a line ships an insecure client.
 0002-config-server-verified-tls.patch
+0003-config-server-client-status.patch
