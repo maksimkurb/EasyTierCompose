@@ -555,8 +555,15 @@
     <string name="web_cached_notice_plain">Используется сохранённая конфигурация от %1$s.</string>
     <string name="error_web_tls_rejected">Сертификат центрального сервера отклонён</string>
     <string name="error_web_token_rejected">Центральный сервер отклонил токен или приглашение</string>
-    <string name="error_web_device_blocked">Центральный сервер заблокировал это устройство</string>
+    <string name="error_web_device_blocked">Центральный сервер заблокировал это устройство. Сохранённая конфигурация удалена</string>
     <string name="error_web_rejected">Центральный сервер отклонил это устройство</string>
     <string name="error_web_sync_no_config">Подключено, но сервер не прислал конфигурацию. Возможно, устройство ещё ждёт одобрения.</string>
     <string name="error_web_config_unreadable">Не удалось прочитать конфигурацию, присланную сервером</string>
+    <string name="profiles_add_scan_qr">Сканировать QR-код</string>
+    <string name="profiles_qr_prompt">Наведите камеру на QR-код приглашения или конфигурации</string>
+    <string name="profiles_qr_unrecognized">Этот QR-код не является приглашением или ссылкой на конфигурацию EasyTier</string>
+    <string name="profiles_qr_choose_title">Что это за ссылка?</string>
+    <string name="profiles_qr_choose_message">Ссылка на %1$s может быть приглашением на сервер конфигурации или файлом конфигурации TOML. По приглашению подключение пойдёт через WebSocket (https заменяется на wss).</string>
+    <string name="profiles_qr_as_config_server">Сервер конфигурации</string>
+    <string name="profiles_qr_as_toml">Файл TOML</string>
 </resources>

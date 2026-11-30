@@ -37,7 +37,11 @@ management, network orchestration and two ways of attaching the virtual network 
   including a rejected TLS certificate, a rejected token or invite and a blocked device, with the server's
   message — whether the running configuration is live or cached, and the last sync time. A network deleted by
   the server turns the VPN off until the server sends a new one. Root TUN mode is not available for these
-  profiles (the client runs in the app process); use VPN Service or No TUN.
+  profiles (the client runs in the app process); use VPN Service or No TUN. When the server blocks the device or
+  deletes its network, the cached configuration is deleted too.
+- **QR scanning** — *Profiles → Scan QR code* reads a config-server invite (such as EasyPlane's
+  `wss://host/<token>`), a share link or a TOML link. An `https://` link with a path is ambiguous, so the app asks.
+  The camera is used only while scanning and frames are processed on the device.
 - **Magic DNS** — EasyTier's built-in DNS (`100.100.100.101`) in both TUN modes; `ROOT_TUN` additionally switches the system DNS through the root shell
 - **Peers screen** — runtime peers with virtual IP, latency, tunnel protocol, packet loss, NAT type and cost (direct / relay)
 - **Global overrides** — TUN device name, `no_tun` and SOCKS5 (port and listen address) shared by all profiles

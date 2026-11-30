@@ -390,6 +390,12 @@ data class EasyTierProfile(
     val cachedToml: String? = null,
     /** Epoch millis of the last successful config-server sync. */
     val cachedAt: Long? = null,
+    /**
+     * Epoch millis at which the server revoked this device (blocked it or removed
+     * its network) and the cache was deleted. Keeps an older copy, e.g. in an
+     * open editor draft, from restoring the deleted configuration.
+     */
+    val cacheRevokedAt: Long? = null,
 )
 
 /** True when the profile's network configuration is delivered by a config server. */

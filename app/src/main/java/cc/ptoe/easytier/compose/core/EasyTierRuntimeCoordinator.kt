@@ -268,6 +268,8 @@ class EasyTierRuntimeCoordinator private constructor(
 
         override suspend fun persistCache(toml: String, syncedAt: Long) = persistWebCache(profile.id, toml, syncedAt)
 
+        override suspend fun revokeCache(revokedAt: Long) = revokeWebCache(profile, revokedAt)
+
         override fun publish(status: RuntimeStatus) {
             // A stopped/replaced session must not overwrite STOPPING/STOPPED.
             val session = owner ?: return
@@ -339,9 +341,18 @@ class EasyTierRuntimeCoordinator private constructor(
                 hostname = effective.hostname,
                 machineId = profileRepository.machineId(),
                 now = System::currentTimeMillis,
-            )
+            ).also { result ->
+                if (result is WebSyncResult.Failure && result.messageRes == R.string.error_web_device_blocked) {
+                    revokeWebCache(profile, System.currentTimeMillis())
+                }
+            }
         }
     }.await()
+
+    private suspend fun revokeWebCache(profile: EasyTierProfile, revokedAt: Long) {
+        runCatching { profileRepository.revokeWebCache(profile.id, profile.configServerUrl, revokedAt) }
+            .onFailure { Log.w(TAG, "could not delete the config-server cache: ${it.javaClass.simpleName}") }
+    }
 
     /** Persists a successful sync; the cache is only ever written on success. */
     private suspend fun persistWebCache(profileId: String, toml: String, syncedAt: Long) {

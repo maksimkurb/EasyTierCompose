@@ -324,6 +324,13 @@ internal fun preserveNewerWebCache(incoming: EasyTierProfile, stored: EasyTierPr
     if (stored == null || stored.id != incoming.id) return incoming
     if (incoming.kind != ProfileKind.WEB_MANAGED || stored.kind != ProfileKind.WEB_MANAGED) return incoming
     if (incoming.configServerUrl?.trim() != stored.configServerUrl?.trim()) return incoming
+    val revokedAt = stored.cacheRevokedAt
+    if (revokedAt != null) {
+        val incomingIsOlder = (incoming.cachedAt ?: 0L) <= revokedAt
+        if (incomingIsOlder && stored.cachedToml.isNullOrBlank()) {
+            return incoming.copy(cachedToml = null, cachedAt = null, cacheRevokedAt = revokedAt)
+        }
+    }
     val storedAt = stored.cachedAt ?: return incoming
     if (stored.cachedToml.isNullOrBlank()) return incoming
     val incomingAt = incoming.cachedAt

@@ -245,6 +245,8 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.tomlj)
+    // QR scanner (ZXing, Apache-2.0): no Google services, so F-Droid builds keep working.
+    implementation(libs.zxing.android.embedded)
     implementation(libs.libsu.core)
     implementation(libs.kotlin.parcelize.runtime)
     implementation(libs.libsu.service)

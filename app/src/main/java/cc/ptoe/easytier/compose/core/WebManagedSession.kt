@@ -11,8 +11,10 @@ import cc.ptoe.easytier.compose.data.TunMode
 import cc.ptoe.easytier.compose.data.WebConfigOrigin
 import cc.ptoe.easytier.compose.data.WebServerState
 import cc.ptoe.easytier.compose.data.WebSessionStatus
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** Device-level TUN options of the delivered configuration. */
@@ -54,6 +56,9 @@ internal interface WebSessionPorts {
 
     /** Stores a delivered configuration in the profile's offline cache. */
     suspend fun persistCache(toml: String, syncedAt: Long)
+
+    /** Deletes the stored cache: the server no longer allows this device to use it. */
+    suspend fun revokeCache(revokedAt: Long)
 
     fun publish(status: RuntimeStatus)
 
@@ -207,6 +212,13 @@ internal class WebManagedSession(
 
     private suspend fun tick(): WebSessionEnd? {
         refreshHealth()
+        if (health.state == WebServerState.DEVICE_BLOCKED) {
+            ports.log("config server blocked this device; deleting the cached configuration")
+            revokeCache()
+            // Leaving LIVE also keeps captureOnStop() from storing the configuration again.
+            phase = Phase.REMOVED
+            return WebSessionEnd(R.string.error_web_device_blocked)
+        }
         return when (phase) {
             Phase.WAITING -> {
                 val elapsed = ports.now() - startedAt
@@ -432,7 +444,20 @@ internal class WebManagedSession(
         clearRuntime()
         phase = Phase.REMOVED
         sessionError = null
+        // The server deletes a network only to take it away (block, removal):
+        // it must not come back from the cache on the next Connect.
+        revokeCache()
+        // The next client status (e.g. "device is blocked") is due now, not in 5 s.
+        pollSoon = true
         publishWaiting()
+    }
+
+    private suspend fun revokeCache() {
+        cacheUsable = false
+        liveToml = null
+        lastSyncedAt = null
+        // A Disconnect arriving right now must not leave the revoked secrets behind.
+        withContext(NonCancellable) { ports.revokeCache(ports.now()) }
     }
 
     /** Reads and parses the delivered configuration, retrying once (the instance may still be starting). */

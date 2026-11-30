@@ -527,8 +527,15 @@
     <string name="web_cached_notice_plain">Using the cached configuration from %1$s.</string>
     <string name="error_web_tls_rejected">The config server\'s certificate was rejected</string>
     <string name="error_web_token_rejected">The config server rejected the token or invite</string>
-    <string name="error_web_device_blocked">The config server has blocked this device</string>
+    <string name="error_web_device_blocked">The config server has blocked this device. The saved configuration was deleted</string>
     <string name="error_web_rejected">The config server rejected this device</string>
     <string name="error_web_sync_no_config">Connected, but the server sent no configuration. The device may still be waiting for approval.</string>
     <string name="error_web_config_unreadable">The configuration sent by the server could not be read</string>
-</resources>
+    <string name="profiles_add_scan_qr">Scan QR code</string>
+    <string name="profiles_qr_prompt">Point the camera at an invite or configuration QR code</string>
+    <string name="profiles_qr_unrecognized">This QR code is not an EasyTier invite or configuration link</string>
+    <string name="profiles_qr_choose_title">What is this link?</string>
+    <string name="profiles_qr_choose_message">The link to %1$s can be a config server invite or a TOML configuration file. An invite will be connected over WebSocket (https becomes wss).</string>
+    <string name="profiles_qr_as_config_server">Config server</string>
+    <string name="profiles_qr_as_toml">TOML file</string>
+</resources>

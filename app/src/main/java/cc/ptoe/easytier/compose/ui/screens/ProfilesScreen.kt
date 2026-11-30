@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -48,6 +49,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -67,6 +69,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import cc.ptoe.easytier.compose.R
+import cc.ptoe.easytier.compose.core.QrPayload
+import cc.ptoe.easytier.compose.core.classifyQrPayload
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import cc.ptoe.easytier.compose.core.ProfileLinkResult
 import cc.ptoe.easytier.compose.core.ProfileLinkSource
 import cc.ptoe.easytier.compose.core.TomlConfigBuilder
@@ -110,6 +116,9 @@ internal fun ProfilesScreen(
     var configServerUrl by remember { mutableStateOf("") }
     var configServerError by remember { mutableStateOf<String?>(null) }
     var importError by remember { mutableStateOf<String?>(null) }
+    // A scanned https:// URL the user still has to identify. Saveable: the
+    // scanner runs in its own activity and this one may be recreated meanwhile.
+    var scannedWebUrl by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingExport by remember { mutableStateOf<Pair<EasyTierProfile, String>?>(null) }
 
     fun handleImportText(text: String, sourceUrl: String? = null) {
@@ -189,6 +198,29 @@ internal fun ProfilesScreen(
             }
         }
     }
+
+    fun openAsTomlLink(url: String) {
+        // Prefilled, not fetched: the user confirms before anything is requested.
+        linkUrl = url
+        linkError = null
+        showLinkDialog = true
+    }
+
+    val scanQr = rememberLauncherForActivityResult(ScanContract()) { result ->
+        val text = result.contents ?: return@rememberLauncherForActivityResult
+        when (val payload = classifyQrPayload(text)) {
+            is QrPayload.ConfigServer -> addConfigServer(payload.url)
+            is QrPayload.WebUrl -> scannedWebUrl = payload.url
+            is QrPayload.TomlLink -> openAsTomlLink(payload.url)
+            is QrPayload.ShareLink -> {
+                openAsTomlLink(payload.link)
+                fetchFromLink()
+            }
+
+            QrPayload.Unrecognized -> importError = context.getString(R.string.profiles_qr_unrecognized)
+        }
+    }
+    val scanPrompt = stringResource(R.string.profiles_qr_prompt)
 
     Box(Modifier.fillMaxSize()) {
         if (state.profiles.isNotEmpty()) {
@@ -291,6 +323,17 @@ internal fun ProfilesScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     // Farthest action first; the column stacks upward from the FAB.
+                    FabMenuAction(stringResource(R.string.profiles_add_scan_qr), Icons.Default.QrCodeScanner) {
+                        selectAddAction {
+                            scanQr.launch(
+                                ScanOptions()
+                                    .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                                    .setPrompt(scanPrompt)
+                                    .setBeepEnabled(false)
+                                    .setOrientationLocked(false),
+                            )
+                        }
+                    }
                     FabMenuAction(stringResource(R.string.profiles_add_config_server), Icons.Default.Cloud) {
                         selectAddAction {
                             configServerUrl = ""
@@ -387,6 +430,32 @@ internal fun ProfilesScreen(
                 }
             },
             onDismiss = { showConfigServerDialog = false },
+        )
+    }
+
+    scannedWebUrl?.let { url ->
+        val payload = classifyQrPayload(url) as? QrPayload.WebUrl ?: return@let
+        AlertDialog(
+            onDismissRequest = { scannedWebUrl = null },
+            title = { Text(stringResource(R.string.profiles_qr_choose_title)) },
+            // Host only: the path may be the token.
+            text = { Text(stringResource(R.string.profiles_qr_choose_message, configServerHost(url))) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        scannedWebUrl = null
+                        addConfigServer(payload.configServerUrl)
+                    },
+                ) { Text(stringResource(R.string.profiles_qr_as_config_server)) }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        scannedWebUrl = null
+                        openAsTomlLink(payload.url)
+                    },
+                ) { Text(stringResource(R.string.profiles_qr_as_toml)) }
+            },
         )
     }
 

@@ -1,5 +1,6 @@
 package cc.ptoe.easytier.compose
 
+import cc.ptoe.easytier.compose.R
 import cc.ptoe.easytier.compose.core.CachedStartResult
 import cc.ptoe.easytier.compose.core.NetworkInfo
 import cc.ptoe.easytier.compose.core.WebConfigServerBridge
@@ -8,6 +9,7 @@ import cc.ptoe.easytier.compose.core.WebSessionEnd
 import cc.ptoe.easytier.compose.core.WebSessionPorts
 import cc.ptoe.easytier.compose.core.WebSyncResult
 import cc.ptoe.easytier.compose.core.WebTunConfig
+import cc.ptoe.easytier.compose.core.preserveNewerWebCache
 import cc.ptoe.easytier.compose.core.runWebConfigSync
 import cc.ptoe.easytier.compose.data.ConnectionStage
 import cc.ptoe.easytier.compose.data.EasyTierProfile
@@ -147,6 +149,11 @@ class WebManagedSessionTest {
         override fun networkInfo(instanceName: String): NetworkInfo? = infos[instanceName]
         override suspend fun persistCache(toml: String, syncedAt: Long) {
             persisted += toml
+        }
+
+        var revocations = 0
+        override suspend fun revokeCache(revokedAt: Long) {
+            revocations++
         }
 
         override fun publish(status: RuntimeStatus) {
@@ -515,6 +522,61 @@ class WebManagedSessionTest {
     }
 
     // --- Sync now ---------------------------------------------------------------
+
+    @Test
+    fun `a blocked device deletes the cache and ends instead of using it`() = runTest {
+        val h = startSession(profile(cached = toml())) {
+            it.connected = true
+            it.lastError = "config-server heartbeat failed: device is blocked"
+        }
+        advanceTimeBy(60_000); runCurrent()
+        assertEquals(1, h.ports.revocations)
+        assertEquals(0, h.ports.cachedStarts)
+        assertEquals(R.string.error_web_device_blocked, h.end()?.messageRes)
+    }
+
+    @Test
+    fun `blocking a live device revokes the cache and nothing is captured on stop`() = runTest {
+        val h = startSession(profile(cached = toml())) { it.registered() }
+        h.bridge.configs["lab"] = ArrayDeque(listOf(toml()))
+        h.ports.infos["lab"] = info()
+        h.bridge.emit(applied())
+        runCurrent()
+        val persistedBefore = h.ports.persisted.size
+        h.bridge.emit(removed())
+        runCurrent()
+        assertEquals(1, h.ports.revocations)
+        assertEquals(1, h.ports.tunStops)
+        h.bridge.connected = true
+        h.bridge.lastError = "config-server heartbeat failed: device is blocked"
+        advanceTimeBy(2_000); runCurrent()
+        assertEquals(R.string.error_web_device_blocked, h.end()?.messageRes)
+        assertEquals(persistedBefore, h.ports.persisted.size)
+    }
+
+    @Test
+    fun `an unknown token keeps the cache`() = runTest {
+        val h = startSession(profile(cached = toml())) {
+            it.connected = true
+            it.lastError = "config-server heartbeat failed: unknown config-server token"
+        }
+        advanceTimeBy(13_000); runCurrent()
+        assertEquals(0, h.ports.revocations)
+        assertEquals(1, h.ports.cachedStarts)
+        h.job.cancel()
+    }
+
+    @Test
+    fun `an older editor draft cannot restore a revoked cache`() {
+        val draft = profile(cached = toml()).copy(cachedAt = 100L)
+        val revoked = draft.copy(cachedToml = null, cachedAt = null, cacheRevokedAt = 200L)
+        val saved = preserveNewerWebCache(draft, revoked)
+        assertNull(saved.cachedToml)
+        assertEquals(200L, saved.cacheRevokedAt)
+        // A configuration delivered after the revocation is accepted again.
+        val resynced = draft.copy(cachedAt = 300L)
+        assertEquals(toml(), preserveNewerWebCache(resynced, revoked).cachedToml)
+    }
 
     @Test
     fun `sync returns the delivered configuration and stops the client`() = runTest {

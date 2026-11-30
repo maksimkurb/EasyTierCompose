@@ -515,8 +515,15 @@
     <string name="web_cached_notice_plain">正在使用 %1$s 缓存的配置。</string>
     <string name="error_web_tls_rejected">配置服务器的证书被拒绝</string>
     <string name="error_web_token_rejected">配置服务器拒绝了令牌或邀请</string>
-    <string name="error_web_device_blocked">配置服务器已封禁此设备</string>
+    <string name="error_web_device_blocked">配置服务器已封禁此设备，已删除保存的配置</string>
     <string name="error_web_rejected">配置服务器拒绝了此设备</string>
     <string name="error_web_sync_no_config">已连接，但服务器未发送配置。此设备可能仍在等待批准。</string>
     <string name="error_web_config_unreadable">无法读取服务器发送的配置</string>
-    </resources>
+        <string name="profiles_add_scan_qr">扫描二维码</string>
+    <string name="profiles_qr_prompt">将摄像头对准邀请或配置二维码</string>
+    <string name="profiles_qr_unrecognized">此二维码不是 EasyTier 邀请或配置链接</string>
+    <string name="profiles_qr_choose_title">这是什么链接？</string>
+    <string name="profiles_qr_choose_message">指向 %1$s 的链接可能是配置服务器邀请，也可能是 TOML 配置文件。邀请将通过 WebSocket 连接（https 改为 wss）。</string>
+    <string name="profiles_qr_as_config_server">配置服务器</string>
+    <string name="profiles_qr_as_toml">TOML 文件</string>
+</resources>

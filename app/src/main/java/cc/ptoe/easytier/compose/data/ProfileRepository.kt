@@ -115,6 +115,25 @@ class ProfileRepository(private val context: Context) {
         return updated
     }
 
+    /**
+     * Deletes the cached server configuration of a web-managed profile after the
+     * server revoked this device. [serverUrl] guards against wiping a profile
+     * that has meanwhile been pointed at another server.
+     */
+    suspend fun revokeWebCache(profileId: String, serverUrl: String?, revokedAt: Long) {
+        context.easyTierProfilesDataStore.edit { preferences ->
+            val existing = decodeProfiles(preferences[profilesKey])
+            val index = existing.indexOfFirst { it.id == profileId }
+            if (index < 0) return@edit
+            val profile = existing[index]
+            if (profile.kind != ProfileKind.WEB_MANAGED) return@edit
+            if (profile.configServerUrl?.trim() != serverUrl?.trim()) return@edit
+            val revoked = profile.copy(cachedToml = null, cachedAt = null, cacheRevokedAt = revokedAt)
+            val list = existing.toMutableList().also { it[index] = revoked }
+            preferences[profilesKey] = json.encodeToString(ListSerializer(EasyTierProfile.serializer()), list)
+        }
+    }
+
     private fun decodeProfiles(raw: String?): List<EasyTierProfile> = raw?.let {
         runCatching { json.decodeFromString(ListSerializer(EasyTierProfile.serializer()), it) }.getOrDefault(emptyList())
     } ?: emptyList()

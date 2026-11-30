@@ -170,9 +170,17 @@ class EasyTierViewModel(
                 }
             }
 
-            is WebSyncResult.Failure -> webSyncError.value = result.detail
-                ?.let { ValidationMessage.Detailed(result.messageRes, it) }
-                ?: ValidationMessage.Resource(result.messageRes)
+            is WebSyncResult.Failure -> {
+                // The stored cache is already deleted; drop the open draft's copy too.
+                if (result.messageRes == R.string.error_web_device_blocked) {
+                    draft.value = draft.value?.let {
+                        if (it.id == profile.id) it.copy(cachedToml = null, cachedAt = null) else it
+                    }
+                }
+                webSyncError.value = result.detail
+                    ?.let { ValidationMessage.Detailed(result.messageRes, it) }
+                    ?: ValidationMessage.Resource(result.messageRes)
+            }
         }
     }
 
